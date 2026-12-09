@@ -18,6 +18,7 @@ catalogs, evaluation examples and training settings may differ.
 | Train selected configurations | `run_gpt2_tuned_all.py`, `run_sasrec_tuned_all.py`, `run_sasrec_sce_tuned_all.py` |
 | Evaluate SASRec scalable cross-entropy | `evaluate_sasrec_sce_tuned.py` |
 | First SFT-only control | `sft_finetune_control.py`, `sft_finetune_control_yambda.py`, `sft_finetune_control_matched.py` |
+| GRPO (MiniOneRec) fine-tuning of TIGER and GPT-2 | `run_rl.py` |
 
 For example, run `python scripts/exp2-tuned-params/tuning_gpt2.py --help` from
 the repository root for dataset and protocol options. GPT-2 tuning supports a

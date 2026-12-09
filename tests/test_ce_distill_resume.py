@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import copy
+from dataclasses import replace
 import importlib.util
 from pathlib import Path
 import random
@@ -235,6 +236,37 @@ def test_epoch_boundary_resume_advances_once(tmp_path):
     resumed.fit(loader())
     assert interrupted.method.seen + resumed.method.seen == full.method.seen
     assert_nested_equal(resumed.model.state_dict(), full.model.state_dict())
+
+
+@pytest.mark.parametrize("updates_before_stop", [1, 3])
+def test_rebatch_continues_exact_shuffled_examples_and_optimizer_steps(tmp_path, updates_before_stop):
+    class ManyRows(Rows):
+        def __len__(self):
+            return 4197  # final update includes a partial microbatch in both layouts
+
+    def batches(batch):
+        return DataLoader(ManyRows(), batch_size=batch, shuffle=True,
+                          generator=torch.Generator().manual_seed(37))
+
+    initial = Model().state_dict()
+    old = make_trainer(tmp_path, initial, trainer_type=InterruptingTrainer)
+    old.cfg = replace(old.cfg, max_epochs=1, gradient_accumulation_steps=16)
+    old.interrupt_at = updates_before_stop
+    with pytest.raises(Interrupted):
+        old.fit(batches(128))
+    new = make_trainer(tmp_path, initial)
+    new.cfg = replace(new.cfg, max_epochs=1, gradient_accumulation_steps=8)
+    payload = new.load_checkpoint(tmp_path / "last.pt")
+    translated = MODULE.rebatch_progress(payload, old_batch=128, new_batch=256, num_examples=4197, seed=37)
+    assert translated["optimizer_state_dict"] is payload["optimizer_state_dict"]
+    assert translated["trainer_state"] is payload["trainer_state"]
+    assert translated["epoch_progress"]["rng_state"] is payload["epoch_progress"]["rng_state"]
+    assert payload["epoch_progress"]["gradient_accumulation_steps"] == 16
+    new.restore_progress(translated)
+    new.fit(batches(256))
+    consumed = [i for _, rows in old.method.seen + new.method.seen for i in rows]
+    assert consumed == torch.randperm(4197, generator=torch.Generator().manual_seed(37)).tolist()
+    assert new.state.optimizer_step == 3
 
 
 def test_mid_epoch_resume_preserves_batch_scheduler(tmp_path):

@@ -43,6 +43,41 @@ def restore_rng(state: Mapping[str, Any]) -> None:
         torch.cuda.set_rng_state_all([value.cpu() for value in state["cuda"]])
 
 
+def rebatch_progress(payload: Mapping[str, Any], *, old_batch: int, new_batch: int,
+                     num_examples: int, seed: int) -> dict:
+    """Translate an optimizer-boundary offset in an epoch-seeded, drop_last=False loader."""
+    progress = payload["epoch_progress"]
+    config = payload["trainer_config"]
+    accumulation = int(progress["gradient_accumulation_steps"])
+    if (min(old_batch, new_batch, num_examples, accumulation) <= 0
+            or old_batch * accumulation % new_batch
+            or int(config["gradient_accumulation_steps"]) != accumulation
+            or config.get("max_train_batches") is not None
+            or progress.get("version") != 1 or progress.get("seed") != seed):
+        raise ValueError("Incompatible checkpoint batching, seed or epoch progress version")
+    old_limit = (num_examples + old_batch - 1) // old_batch
+    new_limit = (num_examples + new_batch - 1) // new_batch
+    completed = int(progress["completed_batches"])
+    complete = progress["epoch_complete"]
+    if (progress["epoch_batch_limit"] != old_limit or not 0 <= completed <= old_limit
+            or (complete and completed != old_limit) or (not complete and "rng_state" not in progress)):
+        raise ValueError("Checkpoint offset does not match the original full training epoch")
+    if completed == old_limit:
+        # A short final batch consumes the tail of the epoch, including when
+        # last.pt was saved after that optimizer update but before validation.
+        new_offset = new_limit
+    else:
+        examples_seen = completed * old_batch
+        if completed % accumulation or examples_seen % new_batch:
+            raise ValueError("Checkpoint offset is not an optimizer boundary aligned to the new micro-batch")
+        new_offset = examples_seen // new_batch
+    new_accum = old_batch * accumulation // new_batch
+    return {**payload,
+            "trainer_config": {**config, "gradient_accumulation_steps": new_accum},
+            "epoch_progress": {**progress, "gradient_accumulation_steps": new_accum,
+                               "completed_batches": new_offset, "epoch_batch_limit": new_limit}}
+
+
 class _RemainingBatches:
     def __init__(self, loader, trainer, offset: int, limit: int, rng) -> None:
         self.loader, self.trainer = loader, trainer

@@ -32,6 +32,8 @@ def parser_for(algorithm):
     modes.add_argument("--list", action="store_true", help="print the task grid without loading assets")
     modes.add_argument("--prepare", action="store_true", help="prepare shared data for the selected model and split on CPU")
     parser.add_argument("--index", type=int, help="select one array element")
+    modes.add_argument("--resume-only", action="store_true",
+                       help="require an existing training checkpoint for this exact configuration")
     parser.add_argument("--exclude", nargs=3, metavar=("SPLIT", "MODEL", "DATASET"),
                         help="skip this split/model/dataset for every reward and seed, keeping the original indices")
     if algorithm == "grpo":
@@ -114,7 +116,7 @@ def save_weights(path, payload):
     tmp.replace(path)
 
 
-def run(algorithm, cell, seed, args):
+def _settings_and_directory(algorithm, cell, seed, args):
     beauty = cell.dataset == "beauty_2023"
     settings = {
         "algorithm": algorithm, **asdict(cell), "seed": seed, "initialization": "base",
@@ -134,16 +136,50 @@ def run(algorithm, cell, seed, args):
     directory = args.output_root / algorithm / cell.split / cell.model / cell.dataset
     if cell.reward:
         directory /= cell.reward.replace("×", "x")
-    directory = directory / f"seed_{seed}" / digest
-    directory.mkdir(parents=True, exist_ok=True)
+    return settings, directory / f"seed_{seed}" / digest
+
+
+def run_directory(algorithm, cell, seed, args):
+    """Return the existing run path for these settings without touching the filesystem."""
+    _, directory = _settings_and_directory(algorithm, cell, seed, args)
+    return directory
+
+
+def run(algorithm, cell, seed, args):
+    settings, directory = _settings_and_directory(algorithm, cell, seed, args)
+    if args.resume_only:
+        if not directory.is_dir():
+            raise FileNotFoundError(f"--resume-only could not find {directory}. Check the original input root, "
+                                    "output root, seed and training settings.")
+    else:
+        directory.mkdir(parents=True, exist_ok=True)
     with (directory / ".lock").open("a+") as lock:
         try:
             fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
         except BlockingIOError as exc:
             raise RuntimeError(f"Another worker is running {directory}") from exc
         if not (directory / "final_summary.json").is_file():
+            if args.resume_only:
+                for name in ("last.pt", "resolved_config.json"):
+                    if not (directory / name).is_file():
+                        raise FileNotFoundError(f"--resume-only requires the original {directory / name}")
             train_and_evaluate(algorithm, cell, seed, args, settings, directory)
         print(directory / "final_summary.json", flush=True)
+
+
+def _check_saved_best(directory, best, history, initial_validation):
+    # These are the exact scores from validation before each checkpoint commit.
+    scores = [initial_validation["NDCG@5"], *(entry["validation"]["NDCG@5"] for entry in history)]
+    if not all(math.isfinite(score) for score in scores):
+        raise ValueError(f"Non-finite validation NDCG@5 in {directory / 'last.pt'}")
+    best_index = max(range(len(scores)), key=scores.__getitem__)
+    epoch = best_index - 1
+    filename = "best_init.pt" if epoch == -1 else f"best_epoch_{epoch}.pt"
+    if best["epoch"] != epoch or best["file"] != filename or best["score"] != scores[best_index]:
+        raise ValueError(f"Saved best checkpoint in {directory / 'last.pt'} disagrees with validation history. "
+                         f"Expected {filename} with NDCG@5 {scores[best_index]}")
+    if not (directory / filename).is_file():
+        raise FileNotFoundError(f"Saved best checkpoint is missing: {directory / filename}")
 
 
 def train_and_evaluate(algorithm, cell, seed, args, settings, directory):
@@ -216,15 +252,19 @@ def train_and_evaluate(algorithm, cell, seed, args, settings, directory):
                                  "optimizer_step": trainer.state.optimizer_step, "best": best, "history": history,
                                  "initial_validation": initial_validation})
 
-    if last_path.exists():
+    if args.resume_only or last_path.exists():
         saved = torch.load(last_path, map_location="cpu", weights_only=True)
+        best, history = saved["best"], saved["history"]
+        initial_validation = saved["initial_validation"]
+        _check_saved_best(directory, best, history, initial_validation)
         model.load_state_dict(saved["model"])
         trainer.optimizer.load_state_dict(saved["optimizer"])
         trainer._scaler.load_state_dict(saved["scaler"])
         trainer.state.global_step = saved["step"]
         trainer.state.optimizer_step = saved["optimizer_step"]
-        best, history = saved["best"], saved["history"]
-        initial_validation = saved["initial_validation"]
+        print(f"Restored {last_path} after {len(history)} validated epochs at optimizer step "
+              f"{trainer.state.optimizer_step}. Best checkpoint {best['file']}, validation NDCG@5 {best['score']}",
+              flush=True)
         del saved
     else:
         initial_validation = validate("init")
@@ -247,7 +287,11 @@ def train_and_evaluate(algorithm, cell, seed, args, settings, directory):
         trainer.cfg = replace(trainer.cfg, checkpoint_dir=progress_dir)
         if partial.is_file():
             saved = trainer.load_checkpoint(partial, map_location="cpu")
+            if trainer.state.epoch != epoch:
+                raise ValueError(f"Checkpoint {partial} contains epoch {trainer.state.epoch}, expected {epoch}")
             trainer.restore_progress(saved)
+            print(f"Continuing epoch {epoch + 1} from {partial} at optimizer step {trainer.state.optimizer_step}",
+                  flush=True)
             del saved
         train_metrics, _ = trainer.train_one_epoch(train_loader, epoch=epoch)
         validation = validate(f"epoch {epoch + 1}")

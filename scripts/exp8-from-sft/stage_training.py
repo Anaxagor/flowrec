@@ -37,7 +37,7 @@ def gflow_entry(cell):
 
 def trainer_class(args):
     """Adapt legacy calls to atomic checkpoints and correct mid-epoch resume."""
-    from resumable_trainer import EpochSeededTrainer
+    from resumable_trainer import EpochSeededTrainer, rebatch_progress
 
     class SourceStageTrainer(EpochSeededTrainer):
         @classmethod
@@ -50,6 +50,17 @@ def trainer_class(args):
         def load_checkpoint(self, path, *, load_optimizer=True, **kwargs):
             payload = super().load_checkpoint(path, load_optimizer=load_optimizer, **kwargs)
             if load_optimizer:
+                count = getattr(args, "rebatch_num_examples", None)
+                if count is not None:
+                    progress = payload["epoch_progress"]
+                    if progress["gradient_accumulation_steps"] == 16:
+                        payload = rebatch_progress(payload, old_batch=128, new_batch=256,
+                                                   num_examples=count, seed=self.seed)
+                        progress = payload["epoch_progress"]
+                    # Reconstruct the ramp position from this checkpoint, even if
+                    # a previous restart rewrote resolved_config before its first save.
+                    self.curriculum_position = (
+                        self.state.epoch * progress["epoch_batch_limit"] + progress["completed_batches"])
                 self.restore_progress(payload)
             return payload
 
@@ -63,6 +74,15 @@ def resume_gpt2(trainer, last_checkpoint, *, tag):
     print(f"[{tag}] resumed source-stage checkpoint at epoch={trainer.state.epoch}, "
           f"microstep={trainer.state.global_step}, updates={trainer.state.optimizer_step}", flush=True)
     return previous_epoch
+
+
+def resume_rebatched_curriculum(sampler, trainer, last_checkpoint, *, tag):
+    # global_step remains the true lifetime count of physical batches, whereas
+    # a 10-epoch ramp from now on is measured in batches of 256.
+    offset = trainer.curriculum_position - trainer.state.global_step
+    sampler.cfg = replace(sampler.cfg, curriculum_step_offset=offset)
+    print(f"[{tag}] resumed curriculum at {trainer.curriculum_position}/{sampler.cfg.curriculum_steps} "
+          f"(offset={offset}, alpha={sampler._curriculum_alpha(trainer.state.global_step):.6g})", flush=True)
 
 
 def checked_tiger_load(load, model, checkpoint):
@@ -82,6 +102,18 @@ def resumable_trainers(session):
         stack.enter_context(ce.temporary_attributes(session.base, Trainer=bound))
         if session.source["model"] == "gpt2":
             stack.enter_context(ce.temporary_attributes(session.base, resume_trainer=resume_gpt2))
+            if getattr(session.args, "rebatch_num_examples", None) is not None:
+                find_checkpoint = session.base.resumable_checkpoint
+
+                def require_matching_checkpoint(run_dir, *args):
+                    path = find_checkpoint(run_dir, *args)
+                    if path is None and (run_dir / "checkpoints/last.pt").exists():
+                        raise RuntimeError(f"Cannot resume the existing GFlow checkpoint at {run_dir}")
+                    return path
+
+                stack.enter_context(ce.temporary_attributes(session.base,
+                    resume_sampler_curriculum=resume_rebatched_curriculum,
+                    resumable_checkpoint=require_matching_checkpoint))
         else:
             original_load = session.base.control.load_tiger_checkpoint
             stack.enter_context(ce.temporary_attributes(session.base.control,

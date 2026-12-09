@@ -44,6 +44,8 @@ def test_cli_trains_and_retries_heldout_evaluation(tmp_path, monkeypatch, algori
     calls = []
     val_batches = [batch]
     best_weights = {}
+    interrupted_weights = {}
+    optimizer_updates = []
 
     def heldout():
         calls.append("test")
@@ -94,6 +96,15 @@ def test_cli_trains_and_retries_heldout_evaluation(tmp_path, monkeypatch, algori
                                            atol=0, rtol=0)
             if epoch == peak_epoch:
                 best_weights.update({k: v.clone() for k, v in model.state_dict().items()})
+            if algorithm == "sdpo" and epoch == 14:
+                if not interrupted_weights:
+                    interrupted_weights.update({k: v.clone() for k, v in model.state_dict().items()})
+                    raise RuntimeError("simulated training timeout before validation commit")
+                # Validation resumes with the saved optimizer update from epoch 14.
+                # The best weights and the last validated weights are both older.
+                torch.testing.assert_close(model.state_dict(), interrupted_weights, atol=0, rtol=0)
+                calls.append("validation")
+                return {"NDCG@5": 0.75}
             calls.append("validation")
             # GRPO ties init on the first epoch, then regresses. SDPO improves on epoch 12.
             return {"NDCG@5": 1.0 if epoch == peak_epoch or (peak_epoch == 0 and epoch == 1) else 0.5}
@@ -103,15 +114,40 @@ def test_cli_trains_and_retries_heldout_evaluation(tmp_path, monkeypatch, algori
     monkeypatch.setattr(evaluation, "evaluate_generation_ranking_metrics", evaluate)
     grid = backfill_grpo.cells if algorithm == "grpo" else backfill_sdpo.cells
     argv = ["--index", str(index), "--output-root", str(tmp_path), "--num-workers", "0", "--device", "cpu"]
+    resume_argv = [*argv, "--resume-only"]
+    args = rl_backfill.parser_for(algorithm).parse_args(resume_argv)
+    directory = rl_backfill.run_directory(algorithm, grid()[index], 42, args)
+    with pytest.raises(FileNotFoundError):
+        rl_backfill.main(algorithm, grid, resume_argv)
+    assert not directory.exists()
+    directory.mkdir(parents=True)
+    with pytest.raises(FileNotFoundError, match="last.pt"):
+        rl_backfill.main(algorithm, grid, resume_argv)
+    assert not calls
     if algorithm == "grpo":
         with pytest.raises(RuntimeError, match="simulated first training step interruption"):
             rl_backfill.main(algorithm, grid, argv)
         assert calls == ["validation", "train"]
+    else:
+        trainer_class = import_module("scripts.exp7-ce-distillation.resumable_trainer").EpochSeededTrainer
+        optimizer_step = trainer_class._optimizer_step
+
+        def record_update(trainer):
+            # Give this tiny run a real intra-epoch checkpoint at the timeout.
+            trainer.checkpoint_every_updates = 14
+            optimizer_step(trainer)
+            optimizer_updates.append(trainer.state.optimizer_step)
+
+        monkeypatch.setattr(trainer_class, "_optimizer_step", record_update)
+        with pytest.raises(RuntimeError, match="simulated training timeout"):
+            rl_backfill.main(algorithm, grid, argv)
+        assert calls.count("validation") == 14  # init and epochs 1–13
+        assert (directory / "epoch_13_progress" / "last.pt").is_file()
     with pytest.raises(RuntimeError, match="simulated evaluation interruption"):
-        rl_backfill.main(algorithm, grid, argv)
+        rl_backfill.main(algorithm, grid, resume_argv)
     assert not list(tmp_path.rglob("final_summary.json"))
-    rl_backfill.main(algorithm, grid, argv)
-    rl_backfill.main(algorithm, grid, argv)
+    rl_backfill.main(algorithm, grid, resume_argv)
+    rl_backfill.main(algorithm, grid, resume_argv)
     summary_path, = tmp_path.rglob("final_summary.json")
     summary = json.loads(summary_path.read_text())
     assert summary["sft_weight"] == 0 and summary["num_negatives"] == 16
@@ -122,6 +158,7 @@ def test_cli_trains_and_retries_heldout_evaluation(tmp_path, monkeypatch, algori
     assert calls.count("validation") == stop_epoch + 1
     assert summary["epochs_completed"] == len(summary["history"]) == stop_epoch
     assert summary["best_validation"]["epoch"] + 1 == peak_epoch
+    assert summary["best_validation"]["score"] == 1.0
     best_path = Path(summary["best_checkpoint"])
     assert best_path.is_file()
     if peak_epoch == 0:
@@ -132,3 +169,5 @@ def test_cli_trains_and_retries_heldout_evaluation(tmp_path, monkeypatch, algori
         assert 0 < summary["test_metrics"][f"Coverage@{k}"] <= 1
         assert summary["test_metrics"][f"ARP@{k}"] > 0
     assert calls.count("test") == 2 and calls.count("train") == (stop_epoch + 1 if algorithm == "grpo" else 0)
+    if algorithm == "sdpo":
+        assert optimizer_updates == list(range(1, stop_epoch + 1))

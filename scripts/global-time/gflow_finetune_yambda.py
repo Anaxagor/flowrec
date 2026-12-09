@@ -40,6 +40,8 @@ def training_args(base, cli, seed, scratch, output):
     # The matched GPT-2 K=3 runs fit 128 x four trajectories on an 80 GB
     # card. Keep the same effective batch for its SFT-only control and TIGER.
     batch = 128 if cli.model == "gpt2" or cli.dataset == "beauty_2023" else block["batch_size"]
+    if getattr(cli, "train_micro_batch", None) is not None:
+        batch = cli.train_micro_batch
     if cli.smoke:
         batch = 2
     accum = 1 if cli.smoke else shared["effective_batch"] // batch
@@ -228,13 +230,13 @@ def preparation_outputs_exist(session):
     return session.config_path.is_file() and (session.output_root / "preparation/layout_audit.json").is_file()
 
 
-def load_prepared(session):
+def load_prepared(session, *, publish_outputs=True):
     import ce_yambda_prepared_data as compact
     require_prepared(session)
     cfg = session.base.tiger_runner.build_data_config(session.config, config_path=session.config_path)
     dm = compact.load(session.cache_root / "prefixes", cfg, session.source_identity)
     # GFlow and CE share the checked scratch snapshot, with separate result directories.
-    if not preparation_outputs_exist(session):
+    if publish_outputs and not preparation_outputs_exist(session):
         write_preparation_outputs(session, dm._ce_prepared_audit)
     return dm
 
@@ -301,9 +303,7 @@ def check_factor(session, dm, name, *, require_ready=True):
             raise RuntimeError(f"Factor cache uses different dense-window prefixes at {directory}")
 
 
-def run_cell(session, dm, cell, *, sampler_directory=False):
-    from from_sft_runtime import write_json
-    from stage_training import run_training
+def run_directory(root, cell, *, sampler_directory=False):
     if cell["arm"] == "sft":
         relative = Path("sft_only")
     else:
@@ -311,9 +311,20 @@ def run_cell(session, dm, cell, *, sampler_directory=False):
         if sampler_directory:
             relative /= cell["sampler"]
         relative = relative / f"power_{cell['power']:g}" / f"rho_{cell['rho']:g}" / cell["objective"]
-    session.run_dir = session.output_root / relative / f"seed_{cell['seed']}"
+    return root / relative / f"seed_{cell['seed']}"
+
+
+def run_cell(session, dm, cell, *, sampler_directory=False):
+    from from_sft_runtime import write_json
+    from stage_training import run_training
+
+    session.run_dir = run_directory(session.output_root, cell, sampler_directory=sampler_directory)
     directory = session.run_dir
     with session.base.control.file_lock(directory / ".run.lock"):
+        if getattr(session.options, "train_micro_batch", None) is not None:
+            from yambda_resume_preflight import verify_gflow_continuation
+            verify_gflow_continuation(session, dm, cell)
+            session.args.rebatch_num_examples = len(dm.train_dataset)
         identity = {"cell": cell, "global_init": session.source_identity}
         if "finetune_subset" in session.config:
             identity["finetune_subset"] = session.config["finetune_subset"]
@@ -389,6 +400,13 @@ def execute_global(cli, cell, *, train_cell, input_module, experiment):
             with base.control.file_lock(scratch / "prepare.lock"):
                 prepare(session, profile)
             return
+        if cli.stage == "verify":
+            from yambda_resume_preflight import verify_continuations
+            dm = load_prepared(session, publish_outputs=False)
+            for name in session.cache_dirs():
+                check_factor(session, dm, name)
+            verify_continuations(session, dm)
+            return
         dm = load_prepared(session)
         if cli.stage == "factors":
             factor(session, dm, cli.index)
@@ -402,7 +420,9 @@ def execute_global(cli, cell, *, train_cell, input_module, experiment):
 def run_cli(argv, *, description, experiment, training_stages, build_grid, train_cell,
             datasets=(Y50, Y500), models=("tiger", "gpt2"), execute_stage=execute):
     parser = argparse.ArgumentParser(description=description)
-    parser.add_argument("stage", choices=("list", "prepare", "factors", *training_stages))
+    y500_gpt2 = Y500 in datasets and "gpt2" in models
+    verify = ("verify",) if y500_gpt2 and "gflow" in training_stages else ()
+    parser.add_argument("stage", choices=("list", "prepare", "factors", *verify, *training_stages))
     parser.add_argument("--dataset", required=len(datasets) > 1, choices=datasets, default=datasets[0])
     parser.add_argument("--model", required=len(models) > 1, choices=models, default=models[0])
     parser.add_argument("--index", type=int)
@@ -411,7 +431,18 @@ def run_cli(argv, *, description, experiment, training_stages, build_grid, train
     parser.add_argument("--num-workers", type=int, default=0)
     parser.add_argument("--device", choices=("cuda", "cpu"))
     parser.add_argument("--smoke", action="store_true")
+    if y500_gpt2:
+        parser.add_argument("--train-micro-batch", type=int, choices=(256,),
+                            help="Continue GPT-2/Yambda 500M at 256 × 8 from the last saved optimizer update, "
+                                 "reusing the original prepared inputs and results directory.")
     cli = parser.parse_args(argv)
+    if cli.stage == "verify":
+        cli.train_micro_batch = 256
+    override = getattr(cli, "train_micro_batch", None)
+    if override is not None:
+        if (cli.model != "gpt2" or cli.dataset != Y500 or cli.smoke
+                or cli.stage not in ("verify", "ce", "gflow")):
+            parser.error("The batch restart and its cache check require full GPT-2/Yambda 500M GFlow or CE.")
     grid = build_grid(cli.model, cli.dataset)
     if cli.stage == "list":
         for arm, entries in grid.items():
@@ -420,14 +451,14 @@ def run_cli(argv, *, description, experiment, training_stages, build_grid, train
         return
     if cli.workspace is None or not cli.workspace.is_absolute():
         parser.error("--workspace must be an absolute scratch path")
-    if cli.stage != "prepare":
+    if cli.stage not in ("prepare", "verify"):
         size = len(COMPONENTS) if cli.stage == "factors" else len(grid[cli.stage])
         if cli.index is None or not 0 <= cli.index < size:
             parser.error(f"{cli.stage} requires --index between 0 and {size - 1}")
     if cli.num_workers < 0:
         parser.error("--num-workers must be nonnegative")
     if cli.device is None:
-        cli.device = ("cpu" if cli.stage == "prepare" or (cli.stage == "factors" and cli.index != 0)
+        cli.device = ("cpu" if cli.stage in ("prepare", "verify") or (cli.stage == "factors" and cli.index != 0)
                       else "cuda")
     execute_stage(cli, grid[cli.stage][cli.index] if cli.stage in grid else None, train_cell=train_cell)
 

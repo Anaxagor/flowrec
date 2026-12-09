@@ -223,6 +223,22 @@ CE checkpoints and metrics are written under
 `experiments/global-time/yambda-ce-q-k3/<model>/<dataset>/`, with an additional
 `sampled50/` directory on 500M.
 
+### Continue GPT-2 on Yambda 500M with a larger microbatch
+
+From the project directory, check the prepared inputs and saved optimizer
+checkpoints in the workspace used by the original runs.
+
+```bash
+python scripts/global-time/gflow_finetune_yambda.py verify --model gpt2 --dataset yambda_500m_listens --workspace "$workspace"
+```
+
+After verification, stop the original training processes before resuming
+in the same result directories. Pass `--train-micro-batch 256` to the
+`gflow` or `ce` stage with the original configuration index. Each of the
+18 GFlow and six CE configurations resumes from its last saved optimizer
+update with eight accumulation steps. Completed configurations are skipped.
+A configuration with no saved update starts from the same global init.
+
 | Dataset and model | Training GPU | Estimated time budget per CE run | Observed LOO walltime with K=3 |
 |---|---|---:|---|
 | Yambda 50M, TIGER | V100 32 GB | 12 h | 2.48–6.64 h with three factors and a smooth curriculum |

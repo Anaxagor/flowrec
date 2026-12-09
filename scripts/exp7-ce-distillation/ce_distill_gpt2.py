@@ -173,7 +173,7 @@ def evaluate_splits(base, model, dm, b, device, max_batches):
                                           splits=("validation", "test"))
 
 
-def run_entry(args, entry, matched, base, *, profile=None):
+def run_entry(args, entry, matched, base, *, profile=None, verify_identity_only=False):
     """Run CE with optional dataset-specific data and checkpoint adapters.
 
     The default adapter preserves the original Amazon experiment. Matched
@@ -200,10 +200,11 @@ def run_entry(args, entry, matched, base, *, profile=None):
     config = reward_config(hook("build_run_config")(base, dataset, b), entry)
     dataset_root = getattr(profile, "dataset_root", None)
     run_dir = run_dir_for(args, entry, dataset_root=dataset_root)
-    run_dir.mkdir(parents=True, exist_ok=True)
+    if not verify_identity_only:
+        run_dir.mkdir(parents=True, exist_ok=True)
     config_path = run_dir / "data_reward_config.json"
     device = torch.device(args.device)
-    if device.type == "cuda" and not torch.cuda.is_available():
+    if not verify_identity_only and device.type == "cuda" and not torch.cuda.is_available():
         raise RuntimeError("CUDA requested but unavailable; use --device cpu for a local smoke test")
     schedule = read_json(getattr(args, "protocol_path", PROTOCOL))["shared_schedule"]
     trainer_cfg = TrainerConfig(
@@ -227,7 +228,9 @@ def run_entry(args, entry, matched, base, *, profile=None):
     cached_examples = int(read_json(component_paths[0])["num_examples"])
     curriculum_steps = curriculum_steps_for(args, cached_examples, b.batch_size)
     identity = hook("build_identity")(args, entry, config, trainer_cfg.to_dict(), assets, curriculum_steps)
-    check_identity(run_dir / "identity.json", identity)
+    hook("check_identity")(run_dir / "identity.json", identity)
+    if verify_identity_only:
+        return run_dir
     if (run_dir / "result.json").exists() and read_json(run_dir / "result.json").get("status") == "completed":
         print(f"Already completed: {run_dir}", flush=True)
         return
@@ -314,6 +317,8 @@ def run_entry(args, entry, matched, base, *, profile=None):
     if args.resume and last_checkpoint.exists():
         payload = trainer.load_checkpoint(last_checkpoint)
         resumed = trainer.state.epoch
+        if hasattr(profile, "resume_payload"):
+            payload = profile.resume_payload(payload, num_examples=num_examples, seed=seed)
         trainer.restore_progress(payload)
     write_json(run_dir / "resolved_config.json", {"identity": identity, "method": method.cfg.to_dict(),
         "reward": cache.describe(), "calibration": calibration, "num_examples": num_examples,

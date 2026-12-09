@@ -1,5 +1,5 @@
 """Regression checks for the global last-128 layouts and fine-tuning subsets."""
-from dataclasses import asdict
+from dataclasses import asdict, replace
 import hashlib
 import json
 from pathlib import Path
@@ -151,6 +151,28 @@ def test_global_sampled50_preparation(tmp_path, monkeypatch, model):
     assert json.loads((second_output / pair / "preparation/layout_audit.json").read_text()) == audit
     assert json.loads((second_output / pair / "data_reward_config.json").read_text())["finetune_subset"] == record
     if model == "gpt2":
+        # A larger training microbatch must reopen the committed 128-prefix
+        # snapshot and the three original factor paths, including after a recopy.
+        seen = []
+        with monkeypatch.context() as changes:
+            changes.setattr(base.tiger_runner, "build_data_config",
+                            lambda config, **_: replace(cfg, batch_size=config["dataloader"]["batch_size"]))
+            changes.setattr(runner, "check_factor", lambda session, dm, name: seen.append(name))
+
+            def train(session, dm, cell):
+                assert gpt2.run_batch_settings(session.args, 3) == (256, 8)
+                assert session.args.max_candidate_batch == 1024
+                assert dm.cfg.batch_size == 256
+                assert session.output_root == output / pair
+                assert session.cache_root == scratch and session.source_identity == identity
+                assert dm._ce_prepared_source_indices.tolist() == expected
+
+            runner.run_cli(["gflow", "--model", model, "--dataset", cli.dataset,
+                            "--workspace", str(tmp_path), "--index", "0", "--output-root", str(output),
+                            "--train-micro-batch", "256", "--device", "cpu"],
+                           description="", experiment=runner.EXPERIMENT, training_stages=("gflow",),
+                           build_grid=runner.cells, train_cell=train)
+        assert seen == ["sasrec", "interaction", "sim_hier"]
         restaged.write_text('{"trial":18}')
         with pytest.raises(RuntimeError, match="preparation inputs changed.*checkpoint.json"):
             second.main([*prepare_args, "--output-root", str(second_output)])

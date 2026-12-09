@@ -37,6 +37,7 @@ __pycache__/
 /scripts/global-time/initial_refit_submission.py
 /scripts/global-time/refit_global.py
 /scripts/rl_backfill_submission.py
+/scripts/resume_rl_timeouts.py
 
 # Local-only execution tests
 /tests/test_*_launcher.py
@@ -46,6 +47,8 @@ __pycache__/
 /tests/test_global_initial_refit_submission.py
 /tests/test_global_refit_submission.py
 /tests/test_rl_backfill_submission.py
+/tests/test_resume_rl_timeouts.py
+/tests/test_yambda500_batch_restart.py
 /tests/test_from_sft_preparation_check.py
 /tests/test_from_sft_source_block.py
 /tests/test_from_sft_yambda_recovery.py

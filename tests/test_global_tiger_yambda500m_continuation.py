@@ -25,7 +25,8 @@ def single_threaded_torch():
         torch.set_num_threads(previous)
 
 
-def test_selected_weights_and_scheduled_validation_with_resume(tmp_path, monkeypatch, single_threaded_torch):
+@pytest.mark.parametrize("tied_head", [True, False])
+def test_selected_weights_and_scheduled_validation_with_resume(tmp_path, monkeypatch, single_threaded_torch, tied_head):
     config = json.loads((cont.INITIAL / "resolved_config.json").read_text())
     config["model"].update(embedding_dim=8, num_heads=2, d_kv=4, num_encoder_layers=1,
                            num_decoder_layers=1, dim_feedforward=16)
@@ -48,7 +49,10 @@ def test_selected_weights_and_scheduled_validation_with_resume(tmp_path, monkeyp
     # Standard HPO checkpoint with trained moments and scaler metadata, without an epoch_progress extension.
     initial_cfg = replace(TrainerConfig.from_dict(config["trainer"]), max_epochs=7, checkpoint_dir=source.parent,
                           validate_every_epochs=None, save_best=False, save_last=False)
-    initial = Trainer.from_optimizer_config(model=cont.tiger.build_model(config["model"], dm),
+    original_model = cont.tiger.build_model(config["model"], dm)
+    if tied_head:
+        original_model.model.lm_head.weight = original_model.model.shared.weight
+    initial = Trainer.from_optimizer_config(model=original_model,
                     method=cont.SFTMethod.from_dict(config["method"]), cfg=initial_cfg, device="cpu",
                     **config["optimizer"])
     initial.fit(dm.train_dataloader())
@@ -69,6 +73,7 @@ def test_selected_weights_and_scheduled_validation_with_resume(tmp_path, monkeyp
     monkeypatch.setattr(cont.ContinuationTrainer, "evaluate", validate)
     original_train = cont.ContinuationTrainer.train_one_epoch
     def train_checked(self, train_loader, **kwargs):
+        assert (self.model.model.lm_head.weight is self.model.model.shared.weight) == tied_head
         if kwargs["epoch"] == 7:
             moments = self.optimizer.state_dict()["state"]
             for key, values in source_state["optimizer_state_dict"]["state"].items():
@@ -100,7 +105,11 @@ def test_selected_weights_and_scheduled_validation_with_resume(tmp_path, monkeyp
     assert [m["ndcg_at_10"] for m in result["validation"]] == scores
     assert result["selected_epoch_1based"] == 27
     assert torch.load(out / "best.pt", weights_only=True)["trainer_state"]["epoch"] == 26
-    assert torch.load(out / "last.pt", weights_only=True)["trainer_state"]["epoch"] == 66
+    last = torch.load(out / "last.pt", weights_only=True)
+    weights = last["model_state_dict"]
+    assert weights["model.lm_head.weight"].is_set_to(weights["model.shared.weight"]) == tied_head
+    assert len(last["optimizer_state_dict"]["state"]) == len(source_state["optimizer_state_dict"]["state"])
+    assert last["trainer_state"]["epoch"] == 66
     assert run() == result
 
 

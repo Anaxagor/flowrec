@@ -1,5 +1,6 @@
 """Source-stage dispatch and atomic mid-epoch resume across SFT/GFlow."""
 from copy import deepcopy
+from dataclasses import replace
 import importlib.util
 from pathlib import Path
 from types import SimpleNamespace
@@ -72,6 +73,33 @@ def test_bound_trainer_advances_completed_epoch_once_and_eval_load_does_not_rest
     assert restored.state.epoch == 3
     restored.load_checkpoint(path, load_optimizer=False, load_scheduler=False)
     assert restored.state.epoch == 2
+
+
+@pytest.mark.parametrize("complete,old_offset", [(False, 16), (True, 33)])
+def test_global_rebatch_resumes_curriculum_from_saved_examples(tmp_path, complete, old_offset):
+    from flowrec.candidates.sampler import CandidateSamplerConfig, SemanticIDCandidateSampler
+
+    args = SimpleNamespace(seed=37, checkpoint_every_updates=1, rebatch_num_examples=4197)
+    bound = stage.trainer_class(args)
+    initial = resume.Model().state_dict()
+    trainer = resume.make_trainer(tmp_path, initial, trainer_type=bound)
+    trainer.cfg = replace(trainer.cfg, gradient_accumulation_steps=16)
+    trainer.state.epoch = 3
+    trainer.state.global_step = 3 * 33 + old_offset
+    trainer._completed_batches, trainer._epoch_batch_limit = old_offset, 33
+    trainer._epoch_complete = complete
+    path = Path(trainer.save_checkpoint("last.pt"))
+
+    trainer.cfg = replace(trainer.cfg, gradient_accumulation_steps=8)
+    stage.resume_gpt2(trainer, path, tag="test")
+    new_offset = 17 if complete else 8
+    assert trainer._completed_batches == new_offset
+    assert trainer.state.epoch == 3 + int(complete)
+    sampler = SemanticIDCandidateSampler(CandidateSamplerConfig(mode="curriculum", curriculum_steps=170),
+                                         scorer=trainer.model, item_id_to_semantic_row=torch.arange(2))
+    stage.resume_rebatched_curriculum(sampler, trainer, path, tag="test")
+    assert trainer.curriculum_position == 3 * 17 + new_offset
+    assert trainer.state.global_step + sampler.cfg.curriculum_step_offset == trainer.curriculum_position
 
 
 @pytest.fixture

@@ -105,6 +105,21 @@ class ContinuationTrainer(EpochSeededTrainer):
         return str(path)
 
 
+def restore_embedding_sharing(model, path):
+    """AdamW must see the same Parameter objects as in the saved T5."""
+    weights = torch.load(path, map_location="cpu", weights_only=True, mmap=True)["model_state_dict"]
+    shared = weights["model.shared.weight"]
+    t5 = model.model
+    for stack in ("encoder", "decoder"):
+        if not shared.is_set_to(weights[f"model.{stack}.embed_tokens.weight"]):
+            raise ValueError(f"Expected shared T5 {stack} input embeddings in {path}")
+        getattr(t5, stack).embed_tokens.weight = t5.shared.weight
+    if shared.is_set_to(weights["model.lm_head.weight"]):
+        # The original dropout-0 tied the projection while keeping decoder logits unscaled.
+        # Restore the parameter alias itself, without changing T5's output scaling flag.
+        t5.lm_head.weight = t5.shared.weight
+
+
 def resume_continuation(trainer, path, is_source):
     payload = trainer.load_checkpoint(path, map_location="cpu")
     if not payload["optimizer_state_dict"]["state"] or payload.get("scheduler_state_dict") is not None:
@@ -174,6 +189,10 @@ def train(data, source, digest, config, output, *, device="cuda"):
         runner.seed_everything(config["seed"])
         model = tiger.build_model(config["model"], data)
         expected_ids = model.item_semantic_ids.detach().cpu().clone()
+        resume = last.is_file()
+        checkpoint = last if resume else source
+        model.to(device)
+        restore_embedding_sharing(model, checkpoint)
         method = SFTMethod.from_dict(config["method"])
         cfg = replace(TrainerConfig.from_dict(config["trainer"]), checkpoint_dir=output,
                       max_epochs=total, max_steps=None, max_train_batches=None, max_eval_batches=None,
@@ -184,8 +203,7 @@ def train(data, source, digest, config, output, *, device="cuda"):
             model=model, method=method, cfg=cfg, device=device, seed=config["seed"],
             checkpoint_every_updates=0, logger=JsonlExperimentLogger(output / "training_log.jsonl"),
             **config["optimizer"])
-        resume = last.is_file()
-        payload = resume_continuation(trainer, last if resume else source, is_source=not resume)
+        payload = resume_continuation(trainer, checkpoint, is_source=not resume)
         if not torch.equal(expected_ids, payload["model_state_dict"]["item_semantic_ids"]):
             raise ValueError("The source semantic-ID catalog differs from the prepared data")
         del payload, expected_ids

@@ -144,10 +144,14 @@ candidates, normalizes reward advantages within each group, and optimizes a
 token-level policy-gradient objective with a reference-policy KL penalty.
 The `grpo_weight` and `sft_weight` settings control the GRPO and SFT terms.
 
-The policy-gradient term uses `exp(logp - logp.detach())`, as in MiniOneRec.
-This is the on-policy GRPO formulation; `clip_epsilon` is accepted in the
-configuration but does not affect the loss. The runner selects this method
-with `method.name: "mini-one-rec"`.
+The policy-gradient term uses the ratio of the current policy to the
+log-probabilities recorded when the group was generated, clipped to
+`1 ± clip_epsilon` as in PPO. With one update per group the ratio starts at 1,
+so the gradient equals the on-policy MiniOneRec gradient. The SFT term is off by
+default (`sft_weight: 0.0`). `skip_all_negatives` skips batches in which no
+candidate matches the target item. The runner selects this method with
+`method.name: "mini-one-rec"`; GPT-2 models are trained with
+[`run_rl.py`](scripts/exp2-tuned-params/run_rl.py).
 
 After preparing the dataset, semantic IDs and starting checkpoint referenced
 by the [example configuration](configs/tiger_beauty_mini_one_rec_sample_rule_rank.json),

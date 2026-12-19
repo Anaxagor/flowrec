@@ -3,7 +3,7 @@
 and recommendation collapse.
 
 Context: fine-tuning TIGER with the SASRec reward (see
-scripts/rewards_ablation.py) degrades ranking and, most visibly, coverage.
+scripts/exp4-reward-ablations/rewards_ablation_amazon.py) degrades ranking and, most visibly, coverage.
 Hypothesis: the curriculum negative sampler concentrates on a small set of
 high-SASRec-score items, and the TB loss teaches the model to put its mass
 there.
@@ -12,7 +12,7 @@ Two modes:
 
 ``--mode train`` (default) - recreate the rewards_ablation fine-tuning
     pipeline (SFT checkpoint init, SFT + TB loss with precomputed logZ, SASRec
-    curriculum sampler, 3 negatives, standard-params configs) and rerun it
+    curriculum sampler, 3 negatives, exp4 configs) and rerun it
     with validation on ``val/sft/ndcg@K`` (default K=5, full val set) EVERY
     epoch, while instrumenting the run so that every negative actually drawn
     during training is recorded. The logZ table is recomputed each run to
@@ -33,11 +33,11 @@ Two modes:
 
 ``--mode replay`` - no training: replay the sampler offline against an
     existing fine-tuned run (the sampler depends only on the frozen SASRec
-    teacher and the global step, so per-epoch sampling can be simulated
-    exactly), then run the same collapse analysis on that run's checkpoints.
+    teacher and the global step, so the per-epoch sampling distribution can
+    be probed on a fixed subset of contexts), then run the same collapse analysis on that run's checkpoints.
 
 Run (from repo root, torch env):
-    python scripts/sasrec_reward_analysis.py --dataset beauty
+    python scripts/sasrec_reward_analysis.py --dataset beauty --sft-artifacts checkpoints/exp2/loo_split/initial/tiger
 """
 from __future__ import annotations
 
@@ -71,26 +71,31 @@ import matplotlib.pyplot as plt
 from rewards_ablation_amazon import (
     CHROME,
     TB_SAFE_SASREC_TRANSFORMS,
-    AliasedSFTMethod,
+    CurriculumSampler,
     _style_axis,
     build_curriculum_sampler,
+    build_data_config,
     build_datamodule,
+    build_finetune_model,
     build_gflow_method,
     build_reward_model,
-    build_tiger_model,
+    eval_batch_size,
     find_sasrec_checkpoint,
     indexed_train_loader,
     item_id_to_semantic_row,
     load_exp_configs,
     load_or_compute_logz,
     load_sasrec_teacher,
-    load_sft_checkpoint,
     make_status_logger,
     move_batch,
+    number_label,
     path_from_repo,
     restrict_mapping_to_scorer_vocab,
+    reward_cache_identity,
+    run_key,
     sasrec_alignment_check,
     sasrec_reward_key,
+    saved_model_config,
     select_example_indices,
     semantic_item_tokens,
     semantic_row_to_item_id,
@@ -103,10 +108,11 @@ from flowrec.candidates.sampler import (
 )
 from flowrec.data.datamodule import AmazonReviewDataModule
 from flowrec.ft_methods.base import MethodOutput
+from flowrec.ft_methods.gflow.method import GFlowMethod
 from flowrec.models.base import Batch, FlowRecModel
 from flowrec.models.sasrec import SASRec
 from flowrec.models.tiger import TigerModel
-from flowrec.rewards.sasrec import SASRecRewardConfig, SASRecRewardModel
+from flowrec.rewards.sasrec import SASRecRewardModel
 from flowrec.training import Trainer, TrainerConfig
 
 # Fixed categorical colors (dataviz reference palette): color follows the model.
@@ -198,10 +204,17 @@ def sampling_stats(
 def discover_run_dir(dataset: str, explicit: str | None) -> Path | None:
     if explicit is not None:
         run_dir = path_from_repo(explicit)
-        return run_dir if run_dir.exists() else None
-    root = path_from_repo("experiments/rewards_ablation")
+        if not run_dir.is_dir():
+            raise FileNotFoundError(f"No run directory at {run_dir}")
+        return run_dir
+    root = path_from_repo("experiments")
+    patterns = [
+        f"exp4-reward_ablation/*_rewards_ablation/{dataset}/{run_key('sasrec', 1.0)}/seed_*",
+        f"sasrec_reward_analysis/*_{dataset}_train/**/finetune_sasrec",
+        f"rewards_ablation/*_rewards_ablation/{dataset}/sasrec",
+    ]
     candidates = [
-        p for p in root.glob(f"*_rewards_ablation/{dataset}/sasrec") if (p / "checkpoints").exists()
+        p for pattern in patterns for p in root.glob(pattern) if (p / "checkpoints" / "best.pt").is_file()
     ]
     if not candidates:
         return None
@@ -214,8 +227,11 @@ def load_run_metadata(run_dir: Path) -> dict[str, Any]:
     if resolved_path.exists():
         resolved = json.loads(resolved_path.read_text(encoding="utf-8"))
         sampler_cfg = resolved.get("sampler", {})
-        meta["easy_negative_steps"] = int(sampler_cfg.get("easy_negative_steps", 2000))
-        meta["num_negative_samples"] = int(sampler_cfg.get("num_negative_samples", 3))
+        meta["easy_negative_steps"] = int(sampler_cfg.get("curriculum_steps", sampler_cfg.get("easy_negative_steps", 2000)))
+        meta["num_negative_samples"] = int(sampler_cfg.get("num_negatives", sampler_cfg.get("num_negative_samples", 3)))
+        meta["num_random_negatives"] = int(sampler_cfg.get("num_random_negatives", 0))
+        if "seed" in resolved:
+            meta["seed"] = int(resolved["seed"])
         meta["include_positive"] = bool(sampler_cfg.get("include_positive", True))
         meta["reward"] = resolved.get("reward")
         reward_options = resolved.get("reward_options", {})
@@ -225,6 +241,8 @@ def load_run_metadata(run_dir: Path) -> dict[str, Any]:
     if history_path.exists():
         meta["history"] = json.loads(history_path.read_text(encoding="utf-8")).get("history", [])
         meta["epochs_completed"] = len(meta["history"])
+        if meta["history"] and meta["history"][0].get("global_step"):
+            meta["steps_per_epoch"] = int(meta["history"][0]["global_step"])
     best_sidecar = run_dir / "checkpoints" / "best.pt.json"
     if best_sidecar.exists():
         state = json.loads(best_sidecar.read_text(encoding="utf-8")).get("trainer_state", {})
@@ -260,10 +278,11 @@ def build_replay_sampler(
     item_to_row: torch.Tensor,
     *,
     num_negatives: int,
+    num_random_negatives: int,
     curriculum_steps: int,
     include_positive: bool = True,
 ) -> SemanticIDCandidateSampler:
-    return SemanticIDCandidateSampler(
+    return CurriculumSampler(
         CandidateSamplerConfig(
             mode="curriculum",
             num_negatives=num_negatives,
@@ -275,6 +294,7 @@ def build_replay_sampler(
         item_semantic_ids=item_tokens.cpu(),
         item_id_to_semantic_row=restrict_mapping_to_scorer_vocab(item_to_row, sasrec),
         scorer=sasrec,
+        num_random_negatives=num_random_negatives,
     )
 
 
@@ -316,8 +336,8 @@ def split_negative_candidates(
 class SamplingRecorder:
     """Accumulate the negatives actually drawn during fine-tuning, per epoch.
 
-    Fed by RecordingRewardModel (train batches) and RecordingSFTMethod
-    (validation top-1 recommendations); flushed by the trainer logger on every
+    RecordingGFlowMethod reports training draws and validation top-1
+    recommendations. The trainer logger flushes them on every
     ``epoch_end`` event.
     """
 
@@ -375,8 +395,10 @@ class SamplingRecorder:
         self._rewards.append(neg_rewards[valid].cpu().numpy())
         self._ctx_std.append(neg_rewards.std(dim=1, unbiased=False).cpu().numpy())
         self._batches += 1
-        if trajectories.extra.get("sampler_phase") == "easy":
+        if trajectories.extra["curriculum_alpha"] < 0:
             self._easy_batches += 1
+        else:
+            np.add.at(self.hard_neg_counts, flat.numpy(), 1)
 
         if self._pct_batches < self.pct_batches_per_epoch:
             pct = negative_percentiles(self.sasrec, batch, neg_ids)
@@ -418,9 +440,7 @@ class SamplingRecorder:
         pcts = np.concatenate(self._pcts) if self._pcts else np.zeros(0)
         stats = sampling_stats(counts, rewards, ctx_std, pcts, num_items=self.num_items)
         frac_easy = self._easy_batches / max(self._batches, 1)
-        phase = "easy" if frac_easy >= 0.5 else "hard"
-        if phase == "hard":
-            self.hard_neg_counts += counts
+        phase = "easy" if frac_easy > 0.5 else "hard"
         self.epoch_rows.append({"epoch": epoch, "phase": phase, "frac_easy": frac_easy, **stats})
 
         self.per_epoch_user_data[epoch] = {
@@ -459,27 +479,10 @@ class SamplingRecorder:
         self._reset()
 
 
-class RecordingRewardModel(torch.nn.Module):
-    """Pass-through SASRec reward that reports every training draw to the recorder."""
+class RecordingGFlowMethod(GFlowMethod):
+    """Observe the candidates, cached rewards and generations used by the loss."""
 
-    def __init__(self, base: SASRecRewardModel, recorder: SamplingRecorder) -> None:
-        super().__init__()
-        self.base = base
-        self._recorder = recorder
-
-    def forward(self, batch: Batch, trajectories) -> torch.Tensor:
-        rewards = self.base(batch, trajectories)
-        if self.training:  # training_step only; validation stays unrecorded here
-            self._recorder.record_train(batch, trajectories, rewards)
-        return rewards
-
-
-class RecordingSFTMethod(AliasedSFTMethod):
-    """AliasedSFTMethod that reports validation top-1 generations to the recorder."""
-
-    def __init__(self, cfg, recorder: SamplingRecorder) -> None:
-        super().__init__(cfg)
-        self._recorder = recorder
+    recorder: SamplingRecorder
 
     def compute_loss(
         self,
@@ -490,8 +493,10 @@ class RecordingSFTMethod(AliasedSFTMethod):
         step: int | None = None,
     ) -> MethodOutput:
         out = super().compute_loss(model, batch, stage=stage, step=step)
-        if stage == "val":
-            self._recorder.record_val_generated(out.extra.get("generated_token_ids"))
+        if stage == "train":
+            self.recorder.record_train(batch, out.extra["trajectories"], out.extra["rewards"])
+        elif stage == "val":
+            self.recorder.record_val_generated(out.extra.get("generated_token_ids"))
         return out
 
 
@@ -502,6 +507,7 @@ def run_instrumented_finetune(
     dm: AmazonReviewDataModule,
     dataset: str,
     sasrec: SASRec,
+    teacher_path: Path,
     base_reward: SASRecRewardModel,
     reward_temperature: float,
     item_tokens: torch.Tensor,
@@ -519,14 +525,17 @@ def run_instrumented_finetune(
     run_dir.mkdir(parents=True, exist_ok=True)
     tag = f"{dataset}/sasrec-rerun"
 
-    # Precomputed logZ = log(sum of full-catalog SASRec rewards per context).
-    # Recomputed on every run so it always matches the specified reward
-    # parameters (--reward-transform / --reward-temperature); other rewards'
-    # cache entries are preserved. --reuse-logz-cache opts back into caching.
+    # Keep temperatures separate so a sweep can reuse each full-catalog sum.
     reward_key = sasrec_reward_key(args.reward_transform, reward_temperature)
+    cache_path = path_from_repo(args.logz_cache_dir) / dataset / f"{reward_key}.pt"
+    if args.logz_max_batches is not None:
+        cache_path = run_dir / "smoke_logz.pt"
     logz_payload = load_or_compute_logz(
-        path_from_repo(args.logz_cache_dir) / f"{dataset}.pt",
+        cache_path,
         recompute=not args.reuse_logz_cache,
+        cache_identity=reward_cache_identity(dm, teacher_path, args.reward_transform, reward_temperature),
+        degrees=[1.0],
+        max_batches=args.logz_max_batches,
         dm=dm,
         reward_names=[reward_key],
         reward_models={reward_key: base_reward},
@@ -534,19 +543,21 @@ def run_instrumented_finetune(
         row_to_item=row_to_item,
         item_to_row=item_to_row,
         device=device,
-        batch_size=512,
+        batch_size=args.logz_batch_size,
         example_infos=[],
     )
-    log_z = logz_payload["rewards"][reward_key]["log_z"]
+    stats = logz_payload["rewards"][run_key(reward_key, 1.0)]
+    log_z = stats["log_z"]
 
-    model = build_tiger_model(dm, tiger_cfg)
-    load_sft_checkpoint(model, path_from_repo(args.sft_artifacts) / dataset / "best.pt")
+    model = build_finetune_model(dm, tiger_cfg, path_from_repo(args.sft_artifacts) / dataset / "best.pt")
 
     sampler = build_curriculum_sampler(
         sasrec=sasrec,
         model=model,
         item_to_row=item_to_row,
         curriculum_steps=easy_steps,
+        num_negatives=args.num_negatives,
+        num_random_negatives=args.num_random_negatives,
         include_positive=not args.tb_exclude_positive,
     )
     recorder = SamplingRecorder(
@@ -559,15 +570,17 @@ def run_instrumented_finetune(
         pct_batches_per_epoch=args.pct_batches_per_epoch,
     )
     method = build_gflow_method(
-        reward_model=RecordingRewardModel(base_reward, recorder),
+        reward_model=base_reward,
         sampler=sampler,
-        log_z=log_z,
+        method_cls=RecordingGFlowMethod,
+        reward_sum=stats["reward_sum"],
+        cache_path=cache_path,
+        dm=dm,
         tiger_cfg=tiger_cfg,
         gflow_weight=args.gflow_weight,
-        include_positive=not args.tb_exclude_positive,
         val_topk=args.val_topk,
     )
-    method.sft_method = RecordingSFTMethod(method.sft_method.cfg, recorder)
+    method.recorder = recorder
 
     max_epochs = int(args.max_epochs if args.max_epochs is not None else trainer_yaml.get("max_epochs", 500))
     patience = (
@@ -578,7 +591,7 @@ def run_instrumented_finetune(
     monitor_k = int(args.val_topk) if args.val_topk else 1
     monitor = f"val/sft/ndcg@{monitor_k}" if args.val_topk else str(trainer_yaml.get("monitor", "val/sft/ndcg@1"))
     lr = float(args.lr if args.lr is not None else trainer_yaml.get("lr", 3e-4))
-    base_logger = make_status_logger(tag)
+    base_logger = make_status_logger(tag, monitor_k)
 
     def logger(payload: dict[str, Any]) -> None:
         if payload.get("type") == "epoch_end":
@@ -615,10 +628,12 @@ def run_instrumented_finetune(
         "reward": "sasrec",
         "reward_key": reward_key,
         "mode": "instrumented_rerun",
+        "seed": int(dm.cfg.seed),
         "gflow": method.cfg.to_dict(),
         "sampler": {
             "type": "sasrec_curriculum",
-            "num_negatives": 3,
+            "num_negatives": args.num_negatives,
+            "num_random_negatives": args.num_random_negatives,
             "include_positive": not args.tb_exclude_positive,
             "curriculum_steps": int(easy_steps),
         },
@@ -629,7 +644,7 @@ def run_instrumented_finetune(
         "logz": {
             "source": "precomputed_full_catalog_reward_sum",
             "mean": float(log_z.mean()),
-            "std": float(log_z.std()),
+            "std": float(log_z.std(unbiased=False)),
         },
         "optimizer": {"lr": lr, "weight_decay": float(trainer_yaml.get("weight_decay", 1e-2))},
         "trainer": trainer.cfg.to_dict(),
@@ -637,7 +652,7 @@ def run_instrumented_finetune(
     write_json(run_dir / "resolved_config.json", resolved)
 
     print(f"[{tag}] starting instrumented fine-tuning: epochs<={max_epochs}, device={device}", flush=True)
-    fit = trainer.fit(indexed_train_loader(dm, shuffle=True), dm.val_dataloader())
+    fit = trainer.fit(indexed_train_loader(dm, shuffle=True, max_examples=len(log_z)), dm.val_dataloader())
     write_json(run_dir / "training_history.json", {"history": fit.state.history})
 
     del model, method, trainer
@@ -649,11 +664,12 @@ def run_instrumented_finetune(
         "reward": "sasrec",
         "reward_transform": str(args.reward_transform),
         "reward_temperature": float(reward_temperature),
-        "tb_exclude_positive": bool(args.tb_exclude_positive),
+        "include_positive": not args.tb_exclude_positive,
         "lr": lr,
         "monitor_k": monitor_k,
         "easy_negative_steps": int(easy_steps),
-        "num_negative_samples": 3,
+        "num_negative_samples": args.num_negatives,
+        "num_random_negatives": args.num_random_negatives,
         "history": fit.state.history,
         "epochs_completed": int(fit.state.epoch + 1),
         "best_epoch": fit.state.best_epoch,
@@ -935,10 +951,8 @@ def mean_sasrec_percentile_per_item(
 
 def item_popularity(dm: AmazonReviewDataModule, item_vocab_size: int) -> np.ndarray:
     pop = np.zeros(item_vocab_size, dtype=np.int64)
-    vc = dm.interactions["item_id"].value_counts()
-    idx = vc.index.to_numpy()
-    keep = (idx >= 0) & (idx < item_vocab_size)
-    pop[idx[keep]] = vc.to_numpy()[keep]
+    for raw_id, count in dm.train_item_counts_by_raw_id.items():
+        pop[dm.item2id[raw_id]] = count
     return pop
 
 
@@ -979,7 +993,7 @@ def run_collapse_analysis(
                 checkpoints[tag] = path
 
     catalog_lookup = {tuple(int(t) for t in row): i for i, row in enumerate(item_tokens.tolist())}
-    num_beams = int(cfgs["tiger"].get("eval_num_beams", 20))
+    num_beams = max(int(cfgs["tiger"].get("eval_num_beams", 20)), args.rec_topk)
     constrain = bool(cfgs["tiger"].get("constrain_valid_sequences", True))
 
     rec_results: dict[str, dict[str, Any]] = {}
@@ -988,8 +1002,7 @@ def run_collapse_analysis(
             rec_results[tag] = cached_rec_results[tag]
             print(f"[recs:{tag}] reusing results computed earlier in this sweep", flush=True)
             continue
-        model = build_tiger_model(dm, cfgs["tiger"])
-        load_sft_checkpoint(model, checkpoint_path)
+        model = build_finetune_model(dm, cfgs["tiger"], checkpoint_path)
         rec_results[tag] = collect_recommendations(
             model, dm, sasrec,
             device=device, top_k=args.rec_topk, num_beams=num_beams, constrain=constrain,
@@ -1038,6 +1051,7 @@ def run_collapse_analysis(
         )
 
         top_ids = np.argsort(ft_counts)[::-1][:20]
+        top_ids = top_ids[ft_counts[top_ids] > 0]
         collapsed_table = pd.DataFrame(
             {
                 "item_id": top_ids,
@@ -1069,7 +1083,7 @@ def run_collapse_analysis(
         }
 
         def top_set(values: np.ndarray, n: int = 50) -> set[int]:
-            return set(int(i) for i in np.argsort(values)[::-1][:n])
+            return {int(i) for i in np.argsort(values)[::-1][:n] if values[i] > 0}
 
         ft_top = top_set(ft_counts)
         overlaps = {
@@ -1100,7 +1114,7 @@ def _shade_easy_phase(ax, switch_epoch: float, x_max: float) -> None:
         return
     ax.axvspan(0, min(switch_epoch, x_max), color=EASY_SHADE, alpha=0.10, zorder=0)
     ax.text(
-        0.02, 0.02, "easy phase", transform=ax.get_yaxis_transform(),
+        0.02, 0.02, "easy phase", transform=ax.transAxes,
         fontsize=7, color=PHASE_COLORS["easy"], va="bottom",
     )
 
@@ -1290,18 +1304,20 @@ def plot_collapse_dynamics(
 def plot_val_trajectory(
     history: list[dict[str, Any]], switch_epoch: float, out_path: Path, dataset: str
 ) -> None:
+    prefix = "val/sft/generation_ndcg@"
+    k = next((key[len(prefix):] for row in history for key in row.get("val", {}) if key.startswith(prefix)), None)
+    if k is None:
+        return
     xs, ndcgs, coverages = [], [], []
     for record in history:
         val = record.get("val", {})
-        if "val/sft/generation_ndcg@1" in val:
+        if f"{prefix}{k}" in val:
             xs.append(int(record.get("epoch", 0)) + 1)
-            ndcgs.append(float(val["val/sft/generation_ndcg@1"]))
-            coverages.append(float(val.get("val/sft/generation_coverage@1", float("nan"))))
-    if not xs:
-        return
+            ndcgs.append(float(val[f"{prefix}{k}"]))
+            coverages.append(float(val.get(f"val/sft/generation_coverage@{k}", float("nan"))))
     fig, axes = plt.subplots(1, 2, figsize=(10.5, 3.2))
     fig.patch.set_facecolor(CHROME["surface"])
-    for ax, values, title in zip(axes, (ndcgs, coverages), ("val NDCG@1", "val coverage@1")):
+    for ax, values, title in zip(axes, (ndcgs, coverages), (f"val NDCG@{k}", f"val coverage@{k}")):
         _style_axis(ax)
         _shade_easy_phase(ax, switch_epoch, max(xs))
         ax.plot(xs, values, color="#1baf7a", linewidth=2.0, marker="o", markersize=3)
@@ -1345,7 +1361,7 @@ def plot_collapse(
     ax.set_xscale("log")
     ax.set_yscale("log")
     ax.set_title(f"item share of top-{top_k} recommendations (sorted)", fontsize=10, color=CHROME["ink"])
-    ax.set_xlabel("item rank (model popularity: by times in top-10)", fontsize=8, color=CHROME["ink2"])
+    ax.set_xlabel(f"item rank by appearances in the top {top_k}", fontsize=8, color=CHROME["ink2"])
     ax.set_ylabel("recommendation share", fontsize=8, color=CHROME["ink2"])
     ax.legend(fontsize=8, frameon=False, labelcolor=CHROME["ink2"])
 
@@ -1541,22 +1557,23 @@ def write_report(
         "",
         f"- mode: **{mode}** "
         + (f"(instrumented re-run of the rewards_ablation pipeline, per-epoch validation on "
-           f"ndcg@{run_meta.get('monitor_k', 1)} over the full val set)"
-           if mode == "train" else "(offline sampler replay against an existing run)"),
+           f"ndcg@{run_meta.get('monitor_k', 1)})"
+           if mode == "train" else "(offline sampler replay)"),
         f"- fine-tuned run: `{run_meta.get('run_dir', 'n/a')}`",
         f"- epochs completed: {run_meta.get('epochs_completed', 'n/a')}, "
         f"best epoch: {run_meta.get('best_epoch', 'n/a')}",
-        f"- curriculum: easy negatives for the first {run_meta.get('easy_negative_steps', 'n/a')} steps "
-        f"(≈ first {switch_epoch:.2f} epochs), hard (high-SASRec-score) negatives afterwards",
+        f"- curriculum: the weight on SASRec scores rises from −1 to +1 over "
+        f"{run_meta.get('easy_negative_steps', 'n/a')} steps, crossing zero after ≈ {switch_epoch:.2f} epochs",
     ]
-    if mode == "train" and run_meta.get("reward_transform") is not None:
+    if run_meta.get("reward_transform") is not None:
         lines.append(
             f"- config: reward transform=**{run_meta['reward_transform']}** "
             f"(T={run_meta.get('reward_temperature', 1.0):g}), "
-            f"TB positive included={not run_meta.get('tb_exclude_positive', False)}, "
-            f"negatives=3 (curriculum), "
-            f"lr={run_meta.get('lr', 'trainer.yaml')}, monitor=ndcg@{run_meta.get('monitor_k', 1)}"
+            f"TB positive included={run_meta['include_positive']}, "
+            f"negatives={run_meta['num_negative_samples']} including {run_meta['num_random_negatives']} uniform"
         )
+        if mode == "train":
+            lines[-1] += f", lr={run_meta['lr']}, monitor=ndcg@{run_meta['monitor_k']}"
     lines.append("")
     if sampling_frame is not None and not sampling_frame.empty:
         has_val = "val_top1_coverage" in sampling_frame.columns
@@ -1655,7 +1672,7 @@ def parse_args() -> argparse.Namespace:
     p.add_argument("--mode", choices=["train", "replay"], default="train",
                    help="train: instrumented re-run of the fine-tuning; replay: offline sampler simulation")
     p.add_argument("--dataset", choices=["beauty", "instruments"], default="beauty")
-    p.add_argument("--config-dir", default="configs/exp1-standard_params")
+    p.add_argument("--config-dir", default="configs/exp4-reward_ablation")
     p.add_argument("--sft-artifacts", required=True, help="Explicit model/dataset root with best.pt and matching model, data and semantic-ID configuration.")
     p.add_argument("--semantic-dir", default=None)
     p.add_argument("--sasrec-checkpoint-dir", default="checkpoints/exp2/loo_split/initial/sasrec")
@@ -1663,13 +1680,19 @@ def parse_args() -> argparse.Namespace:
     p.add_argument("--device", default=None)
     p.add_argument("--seed", type=int, default=None)
     p.add_argument("--num-example-users", type=int, default=4)
-    p.add_argument("--easy-negative-steps", type=int, default=10000,
-                   help="Default: run config (replay) or 2000 (train)")
+    p.add_argument("--easy-negative-steps", type=int, default=None,
+                   help="Total steps to ramp from easy to hard negatives (default: run config or 10000)")
+    p.add_argument("--num-negatives", type=int, default=None, help="Total negatives per context (default 3)")
+    p.add_argument("--num-random-negatives", type=int, default=None, help="Uniform part of the negative budget")
+    p.add_argument("--num-workers", type=int, default=0)
+    p.add_argument("--batch-size", type=int, default=None)
+    p.add_argument("--eval-batch-size", type=int, default=None)
+    p.add_argument("--test-eval-batch-size", type=int, default=None)
     # train mode
     p.add_argument("--max-epochs", type=int, default=None, help="Default: trainer.yaml (early stopping applies)")
     p.add_argument("--early-stopping-patience", type=int, default=None, help="Epochs; default: trainer.yaml")
     p.add_argument("--gflow-weight", type=float, default=0.1)
-    p.add_argument("--improved", action="store_true", default=True,
+    p.add_argument("--improved", action=argparse.BooleanOptionalAction, default=True,
                    help="Preset of the collapse/ranking fixes: exp reward (T=1, teacher-softmax distillation), "
                         "TB excludes the positive, 2 hard + 1 random negatives, lr=3e-5. "
                         "Explicit flags below override individual preset values.")
@@ -1691,13 +1714,16 @@ def parse_args() -> argparse.Namespace:
     p.add_argument("--val-sample-fraction", type=float, default=None,
                    help="Subsample the val set per validation (default: the entire val set)")
     p.add_argument("--logz-cache-dir", default="artifacts/rewards_ablation_logz")
+    p.add_argument("--logz-batch-size", type=int, default=512)
+    p.add_argument("--logz-max-batches", type=int, default=None,
+                   help="Limit logZ and training to a subset, keeping the full cache untouched")
     p.add_argument("--pct-batches-per-epoch", type=int, default=8,
                    help="Train batches per epoch for negative-hardness percentiles")
     p.add_argument("--max-train-batches", type=int, default=None, help="Debug cap")
     p.add_argument("--max-eval-batches", type=int, default=None, help="Debug cap for per-epoch validation")
     # replay mode
     p.add_argument("--run-dir", default=None,
-                   help="replay: fine-tuned run dir (default: latest experiments/rewards_ablation/*/<dataset>/sasrec)")
+                   help="replay: run dir (default: latest SASRec exp4 or instrumented run for this dataset)")
     p.add_argument("--epochs", type=int, default=None, help="replay: epochs to simulate (default: run's count)")
     p.add_argument("--max-analyzed-epochs", type=int, default=20)
     p.add_argument("--sample-batches", type=int, default=24, help="replay: probe train batches per epoch")
@@ -1710,25 +1736,49 @@ def parse_args() -> argparse.Namespace:
     return p.parse_args()
 
 
-def resolve_experiment_options(args: argparse.Namespace) -> None:
+def resolve_experiment_options(args: argparse.Namespace, run_meta: Mapping[str, Any]) -> None:
     """Fill unset experiment knobs from the legacy or --improved preset.
 
     Both presets monitor ndcg@5 (beam 5) on the ENTIRE validation set.
     """
+    if run_meta:
+        for option in ("seed", "reward_transform", "easy_negative_steps", "num_random_negatives"):
+            if getattr(args, option) is None and option in run_meta:
+                setattr(args, option, run_meta[option])
+        if args.num_negatives is None:
+            args.num_negatives = run_meta.get("num_negative_samples")
+        if args.reward_temperature is None and "reward_temperature" in run_meta:
+            args.reward_temperature = [run_meta["reward_temperature"]]
+        if args.tb_exclude_positive is None and "include_positive" in run_meta:
+            args.tb_exclude_positive = not run_meta["include_positive"]
     presets = {
         False: dict(reward_transform="softplus", reward_temperature=[1.0],
-                    tb_exclude_positive=False, lr=None, val_topk=5),
+                    tb_exclude_positive=False, lr=None, val_topk=5, num_random_negatives=0),
         True: dict(reward_transform="exp", reward_temperature=[1.0],
-                   tb_exclude_positive=True, lr=3e-5, val_topk=5),
+                   tb_exclude_positive=True, lr=3e-5, val_topk=5, num_random_negatives=1),
     }
     for key, value in presets[bool(args.improved)].items():
         if getattr(args, key) is None:
             setattr(args, key, value)
+    if args.num_negatives is None:
+        args.num_negatives = 3
+    if args.easy_negative_steps is None:
+        args.easy_negative_steps = 10000
+    if args.num_negatives < 1 or not 0 <= args.num_random_negatives <= args.num_negatives:
+        raise ValueError("A positive negative budget is required, with 0 <= random negatives <= total negatives")
+    if args.logz_batch_size < 1 or (args.logz_max_batches is not None and args.logz_max_batches < 1):
+        raise ValueError("--logz-batch-size and --logz-max-batches must be positive")
+    if any(not np.isfinite(t) or t <= 0 for t in args.reward_temperature):
+        raise ValueError("Reward temperatures must be finite and positive.")
+    if len(set(args.reward_temperature)) != len(args.reward_temperature):
+        raise ValueError("Duplicate reward temperatures would overwrite the same run.")
 
 
 def main() -> int:
     args = parse_args()
-    resolve_experiment_options(args)
+    run_dir = discover_run_dir(args.dataset, args.run_dir) if args.mode == "replay" else None
+    run_meta = load_run_metadata(run_dir) if run_dir is not None else {}
+    resolve_experiment_options(args, run_meta)
     cfgs = load_exp_configs(path_from_repo(args.config_dir))
     seed = int(args.seed if args.seed is not None else cfgs["trainer"].get("seed", 43))
     set_seed(seed)
@@ -1738,22 +1788,25 @@ def main() -> int:
         else ("cuda" if torch.cuda.is_available() else "cpu")
     )
 
-    stamp = datetime.now().strftime("%Y-%m-%d_%H-%M-%S")
+    stamp = datetime.now().strftime("%Y-%m-%d_%H-%M-%S_%f")
     out_dir = path_from_repo(args.output_dir) / f"{stamp}_{args.dataset}_{args.mode}"
-    out_dir.mkdir(parents=True, exist_ok=True)
+    out_dir.mkdir(parents=True, exist_ok=False)
     write_json(out_dir / "cli_args.json", vars(args))
     print(f"[main] output dir: {out_dir}", flush=True)
 
     semantic_dir = path_from_repo(
         args.semantic_dir if args.semantic_dir is not None else cfgs["semantic"].get("semantic_dir")
     )
-    dm = build_datamodule(
+    saved_cfg = saved_model_config(path_from_repo(args.sft_artifacts) / args.dataset / "best.pt")
+    data_cfg, test_batch_size = build_data_config(
         args.dataset,
-        cfgs["dataset"],
-        semantic_id_path=semantic_dir / args.dataset / "semantic_ids.json",
+        cfgs["datasets"]["beauty"],  # dataset_amazon.yaml defines both Beauty and Instruments
         seed=seed,
-        num_workers=0,
+        semantic_dir=semantic_dir,
+        user_hash_mod=max(1, int(saved_cfg.get("user_ids_count", cfgs["tiger"].get("user_ids_count", 0)))),
+        args=args,
     )
+    dm = build_datamodule(data_cfg)
     item_tokens = semantic_item_tokens(dm)
     row_to_item = semantic_row_to_item_id(dm)
     item_to_row = item_id_to_semantic_row(dm)
@@ -1761,9 +1814,8 @@ def main() -> int:
     vocab = int(dm.item_vocab_size)
     catalog_lookup = {tuple(int(t) for t in row): i for i, row in enumerate(item_tokens.tolist())}
 
-    sasrec = load_sasrec_teacher(
-        find_sasrec_checkpoint(path_from_repo(args.sasrec_checkpoint_dir) / args.dataset), dm
-    )
+    teacher_path = find_sasrec_checkpoint(path_from_repo(args.sasrec_checkpoint_dir) / args.dataset)
+    sasrec = load_sasrec_teacher(teacher_path, dm)
     sasrec.to(device)
     sasrec_alignment_check(sasrec, dm, device)
 
@@ -1792,33 +1844,35 @@ def main() -> int:
     example_infos = select_example_indices(dm, args.num_example_users)
     print(f"[main] example users: {example_infos}", flush=True)
 
-    steps_per_epoch = int(np.ceil(len(dm.train_dataset) / dm.cfg.batch_size))
+    train_size = len(dm.train_dataset)
+    if args.mode == "train" and args.logz_max_batches is not None:
+        train_size = min(train_size, args.logz_max_batches * args.logz_batch_size)
+    steps_per_epoch = int(run_meta.get("steps_per_epoch", np.ceil(train_size / dm.cfg.batch_size)))
     if args.max_train_batches is not None:
         steps_per_epoch = min(steps_per_epoch, int(args.max_train_batches))
 
     sampling_frame: pd.DataFrame | None = None
     neg_counts_hard = np.zeros(vocab, dtype=np.int64)
-    run_dir: Path | None = None
-    run_meta: dict[str, Any] = {}
+    easy_steps = args.easy_negative_steps
+    # The sampler ramps from -1 to +1 over the whole curriculum.
+    switch_epoch = easy_steps / (2 * steps_per_epoch)
+    print(f"[main] steps/epoch={steps_per_epoch} -> zero SASRec weight at epoch {switch_epoch:.2f}", flush=True)
 
     if args.mode == "train":
-        easy_steps = int(args.easy_negative_steps if args.easy_negative_steps is not None else 2000)
-        switch_epoch = easy_steps / steps_per_epoch
-        print(f"[main] steps/epoch={steps_per_epoch} -> curriculum switch at epoch {switch_epoch:.2f}", flush=True)
         probe_batches = build_probe_batches(dm, args.pct_batches, seed)
 
         sweep = len(temperatures) > 1
         shared_recs: dict[str, dict[str, Any]] = {}
         sweep_rows: list[dict[str, Any]] = []
         for temperature in temperatures:
-            temp_dir = out_dir / f"T{temperature:g}" if sweep else out_dir
+            temp_dir = out_dir / f"T{number_label(temperature)}" if sweep else out_dir
             temp_dir.mkdir(parents=True, exist_ok=True)
             reward_key, base_reward = make_base_reward(temperature)
             print(f"\n[main] === temperature {temperature:g} (reward={reward_key}) ===", flush=True)
 
             recorder, run_dir, run_meta = run_instrumented_finetune(
                 args=args, cfgs=cfgs, dm=dm, dataset=args.dataset,
-                sasrec=sasrec, base_reward=base_reward, reward_temperature=temperature,
+                sasrec=sasrec, teacher_path=teacher_path, base_reward=base_reward, reward_temperature=temperature,
                 item_tokens=item_tokens, row_to_item=row_to_item, item_to_row=item_to_row,
                 example_infos=example_infos, catalog_lookup=catalog_lookup,
                 device=device, out_dir=temp_dir, easy_steps=easy_steps,
@@ -1855,13 +1909,14 @@ def main() -> int:
             rec_results: dict[str, dict[str, Any]] = {}
             collapsed_table = correlations = overlaps = None
             if not args.skip_collapse:
-                rec_results, collapsed_table, correlations, overlaps = run_collapse_analysis(
-                    args=args, cfgs=cfgs, dm=dm, sasrec=sasrec,
-                    item_tokens=item_tokens, row_to_item=row_to_item,
-                    run_dir=run_dir, neg_counts_hard=recorder.hard_neg_counts,
-                    probe_batches=probe_batches, device=device, out_dir=temp_dir, dataset=args.dataset,
-                    cached_rec_results=shared_recs,
-                )
+                with eval_batch_size(dm, test_batch_size):
+                    rec_results, collapsed_table, correlations, overlaps = run_collapse_analysis(
+                        args=args, cfgs=cfgs, dm=dm, sasrec=sasrec,
+                        item_tokens=item_tokens, row_to_item=row_to_item,
+                        run_dir=run_dir, neg_counts_hard=recorder.hard_neg_counts,
+                        probe_batches=probe_batches, device=device, out_dir=temp_dir, dataset=args.dataset,
+                        cached_rec_results=shared_recs,
+                    )
                 # Baseline/teacher generations do not depend on the temperature;
                 # compute once and reuse across the sweep.
                 for tag in ("sft_baseline", "sasrec_teacher"):
@@ -1920,34 +1975,32 @@ def main() -> int:
         if len(temperatures) > 1:
             print("[warn] replay mode uses only the first temperature", flush=True)
         _, base_reward = make_base_reward(temperatures[0])
-        run_dir = discover_run_dir(args.dataset, args.run_dir)
         if run_dir is None:
             print("[warn] no fine-tuned sasrec run found; collapse analysis limited to the SFT baseline", flush=True)
         else:
-            run_meta = load_run_metadata(run_dir)
             print(f"[main] analyzing run: {run_dir}", flush=True)
             if run_meta.get("reward") not in (None, "sasrec"):
                 print(f"[warn] run reward is {run_meta.get('reward')!r}, expected 'sasrec'", flush=True)
 
-        easy_steps = int(
-            args.easy_negative_steps
-            if args.easy_negative_steps is not None
-            else run_meta.get("easy_negative_steps", 2000)
-        )
         n_epochs = int(args.epochs if args.epochs is not None else run_meta.get("epochs_completed", 10))
-        switch_epoch = easy_steps / steps_per_epoch
-        print(f"[main] steps/epoch={steps_per_epoch} -> curriculum switch at epoch {switch_epoch:.2f}", flush=True)
+        run_meta.update(
+            easy_negative_steps=easy_steps, num_negative_samples=args.num_negatives,
+            num_random_negatives=args.num_random_negatives, include_positive=not args.tb_exclude_positive,
+            reward_transform=args.reward_transform, reward_temperature=temperatures[0],
+        )
 
         probe_batches = build_probe_batches(dm, max(args.sample_batches, args.pct_batches), seed)
-        collator = dm._make_collator()
-        example_batch = move_batch(
-            collator([dm.train_dataset[info["example_index"]] for info in example_infos]), device
-        )
+        if example_infos:
+            collator = dm._make_collator()
+            example_batch = move_batch(
+                collator([dm.train_dataset[info["example_index"]] for info in example_infos]), device
+            )
         sampler = build_replay_sampler(
             sasrec, item_tokens, item_to_row,
-            num_negatives=int(run_meta.get("num_negative_samples", 3)),
+            num_negatives=args.num_negatives,
+            num_random_negatives=args.num_random_negatives,
             curriculum_steps=easy_steps,
-            include_positive=bool(run_meta.get("include_positive", True)),
+            include_positive=not args.tb_exclude_positive,
         )
         epochs = pick_epochs(n_epochs, args.max_analyzed_epochs, switch_epoch)
         print(f"[sampling] analyzing epochs: {[e + 1 for e in epochs]}", flush=True)
@@ -1964,10 +2017,11 @@ def main() -> int:
             if phase == "hard":
                 neg_counts_hard += counts
             rows.append({"epoch": e, "phase": phase, **stats})
-            per_epoch_user_data[e] = replay_example_users(
-                sampler, base_reward, sasrec, example_batch,
-                step=step, draws=args.example_draws, n_users=len(example_infos),
-            )
+            if example_infos:
+                per_epoch_user_data[e] = replay_example_users(
+                    sampler, base_reward, sasrec, example_batch,
+                    step=step, draws=args.example_draws, n_users=len(example_infos),
+                )
             print(
                 f"[sampling] epoch {e + 1} ({phase}): unique_ratio={stats['unique_ratio']:.3f} "
                 f"coverage={stats['catalog_coverage']:.3f} top1%={stats['top1pct_share']:.3f} "
@@ -1997,12 +2051,13 @@ def main() -> int:
     rec_results: dict[str, dict[str, Any]] = {}
     collapsed_table = correlations = overlaps = None
     if not args.skip_collapse:
-        rec_results, collapsed_table, correlations, overlaps = run_collapse_analysis(
-            args=args, cfgs=cfgs, dm=dm, sasrec=sasrec,
-            item_tokens=item_tokens, row_to_item=row_to_item,
-            run_dir=run_dir, neg_counts_hard=neg_counts_hard,
-            probe_batches=probe_batches, device=device, out_dir=out_dir, dataset=args.dataset,
-        )
+        with eval_batch_size(dm, test_batch_size):
+            rec_results, collapsed_table, correlations, overlaps = run_collapse_analysis(
+                args=args, cfgs=cfgs, dm=dm, sasrec=sasrec,
+                item_tokens=item_tokens, row_to_item=row_to_item,
+                run_dir=run_dir, neg_counts_hard=neg_counts_hard,
+                probe_batches=probe_batches, device=device, out_dir=out_dir, dataset=args.dataset,
+            )
 
     write_report(
         out_dir,

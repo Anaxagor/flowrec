@@ -12,12 +12,12 @@ if str(PROJECT_ROOT) not in sys.path:
     sys.path.insert(0, str(PROJECT_ROOT))
 
 from flowrec.data.preprocessors import (
-    apply_k_core_filter,
+    apply_k_core_filter_frame,
     collect_item_ids,
     count_interactions,
-    load_reviews_by_user,
+    load_interactions_frame,
 )
-from flowrec.data.yambda import load_yambda_events_by_user
+from flowrec.data.yambda import load_yambda_interactions_frame
 from flowrec.item_representation.content_embeddings import (
     AmazonItemTextBuilder,
     ContentEmbeddingBuilder,
@@ -220,25 +220,26 @@ def collect_allowed_items(args: argparse.Namespace) -> set[str] | None:
         allowed_sets.append(read_item_ids(resolve_path(args.allowed_items_file)))
 
     if args.reviews_path is not None:
-        user_events = load_reviews_by_user(
+        interactions = load_interactions_frame(
             resolve_path(args.reviews_path),
             item_key=args.review_item_key or args.item_key,
         )
-        filtered = apply_k_core_filter(
-            user_events,
+        filtered = apply_k_core_filter_frame(
+            interactions,
             min_user_interactions=args.min_user_interactions,
             min_item_interactions=args.min_item_interactions,
         )
+        items = collect_item_ids(filtered)
         print(
             "Review filter:",
-            f"raw_interactions={count_interactions(user_events)}",
+            f"raw_interactions={count_interactions(interactions)}",
             f"filtered_interactions={count_interactions(filtered)}",
-            f"items={len(collect_item_ids(filtered))}",
+            f"items={len(items)}",
         )
-        allowed_sets.append(collect_item_ids(filtered))
+        allowed_sets.append(items)
 
     if args.use_hf_yambda_interactions or args.yambda_interactions_path is not None:
-        user_events = load_yambda_events_by_user(
+        interactions = load_yambda_interactions_frame(
             interactions_path=(
                 None
                 if args.yambda_interactions_path is None
@@ -254,10 +255,10 @@ def collect_allowed_items(args: argparse.Namespace) -> set[str] | None:
             organic_filter=args.organic_filter,
             min_played_ratio_pct=args.min_played_ratio_pct,
         )
-        items = collect_item_ids(user_events)
+        items = collect_item_ids(interactions)
         print(
             "Yambda filter:",
-            f"interactions={count_interactions(user_events)}",
+            f"interactions={count_interactions(interactions)}",
             f"items={len(items)}",
         )
         allowed_sets.append(items)

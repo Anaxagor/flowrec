@@ -131,6 +131,13 @@ validation and test data loaders. For GFlowNet, `GFlowMethod` takes an SFT
 method, a candidate sampler and a configured precomputed reward cache; see
 `GFlowConfig` and the experiment documentation for cache preparation.
 
+For `scripts/run_gpt2.py`, use `--method sft` for supervised training.
+For GFlowNet, pass `--reward-cache-path` with the training cache directory
+created by [precompute_reward_cache.py](scripts/precompute_reward_cache.py)
+for the same dataset, split and semantic IDs. This selects `--method gflow`.
+You can also set `method_config.reward_cache_path` in the GPT-2 YAML profile.
+Configure reward components when building the cache.
+
 For details, see the [configuration reference](docs/configuration.md) and
 [rewards and candidate sampling](docs/rewards.md).
 

@@ -1,15 +1,9 @@
 #!/usr/bin/env python
 """Exp4: reward ablation for GFlowNet (trajectory-balance) fine-tuning of TIGER.
 
-.. warning::
-    NOT RUNNABLE against the current GFlowMethod yet. The reward stack this
-    script builds (interaction/positive rewards, level-offset similarity,
-    power compositions) is current, but the training wiring still targets the
-    pre-"simplify gflow training pipeline" (#43) method API: it passes a live
-    ``reward_model`` and a ``PrecomputedLogZ`` to GFlowMethod, which now only
-    consumes a precomputed reward cache (``reward_cache_path``). Port the
-    GFlow wiring (build the cache via scripts/precompute_reward_cache.py and
-    drop the live-reward path) before launching exp4 runs.
+The TB cache stores full-catalog normalizers for each training example and
+power. Candidate rewards are reconstructed from the indexed examples and
+frozen reward components, so the grid needs no dense example-by-item files.
 
 Datasets: Amazon Beauty (2014) and Amazon Beauty 2023. For each dataset the
 script fine-tunes the exp2 SFT TIGER checkpoint under every requested
@@ -40,7 +34,7 @@ Method (fixed across all runs):
     log(sum of R**degree over the full item catalog) and looked up by example
     index during training;
   * 3 negatives per context from the SASRec-signal curriculum sampler
-    (easy negatives for the first --easy-negative-steps steps, then hard).
+    (ramp from easy to hard over --easy-negative-steps).
 
 Inputs (defaults; see parse_args):
   * preprocessing configs:  configs/exp4-reward_ablation/
@@ -57,7 +51,7 @@ Run (from the repo root, torch env):
     python scripts/exp4-reward-ablations/rewards_ablation_amazon.py --dataset all
 Smoke test:
     python scripts/exp4-reward-ablations/rewards_ablation_amazon.py \
-        --dataset beauty --rewards sasrec sasrec_x_ic --reward-degrees 1 4 \
+        --dataset beauty --rewards sasrec sasrec_x_rating --reward-degrees 1 4 \
         --max-epochs 1 --max-train-batches 4 --max-eval-batches 2 \
         --logz-max-batches 4 --skip-baseline --device cpu
 """
@@ -78,7 +72,7 @@ from typing import Any, Iterator, Mapping
 import numpy as np
 import torch
 import yaml
-from torch.utils.data import DataLoader, Dataset
+from torch.utils.data import DataLoader
 
 SCRIPT_DIR = Path(__file__).resolve().parent
 PROJECT_ROOT = SCRIPT_DIR.parent.parent
@@ -95,20 +89,15 @@ from flowrec.candidates.sampler import (
     SemanticIDCandidateSampler,
 )
 from flowrec.data.datamodule import AmazonReviewDataConfig, AmazonReviewDataModule
-from flowrec.data.tensor_batches import TensorizedSequenceCollator
+from flowrec.data.indexed_batches import create_indexed_parts
 from flowrec.ft_methods.base import MethodOutput
-from flowrec.ft_methods.gflow.config import GFlowConfig
+from flowrec.ft_methods.gflow.config import GFLOW_REWARD_EPSILON, GFlowConfig
 from flowrec.ft_methods.gflow.method import GFlowMethod
 from flowrec.ft_methods.sft.config import SFTConfig
 from flowrec.ft_methods.sft.method import SFTMethod
 from flowrec.models.base import Batch, FlowRecModel
 from flowrec.models.sasrec import SASRec, SASRecConfig
 from flowrec.models.tiger import TigerModel
-from flowrec.data.interaction_store import build_positive_history_store
-from flowrec.rewards.interaction import (
-    InteractionRewardConfig,
-    InteractionRewardModel,
-)
 from flowrec.rewards.mix import MixedRewardModel, MultiplicativeRewardModel
 from flowrec.rewards.sasrec import SASRecRewardConfig, SASRecRewardModel
 from flowrec.rewards.similarity import (
@@ -154,8 +143,13 @@ REWARD_CHOICES = tuple(REWARD_SPECS)
 DEFAULT_DEGREES = (1.0, 0.25, 4.0)
 
 
+def number_label(value: float) -> str:
+    """Keep integer labels short without rounding nearby powers to the same cache key."""
+    return repr(float(value)).removesuffix(".0")
+
+
 def run_key(reward_name: str, degree: float) -> str:
-    return f"{reward_name}__deg{degree:g}"
+    return f"{reward_name}__deg{number_label(degree)}"
 
 
 # Fixed categorical palette (dataviz reference palette, light mode); rewards
@@ -248,10 +242,11 @@ def build_data_config(
     """
     if dataset_name not in dataset_yaml.get("datasets", {}):
         raise KeyError(
-            f"{DATASET_CONFIG_FILES[dataset_name]} defines no datasets.{dataset_name} entry."
+            f"Dataset configuration defines no datasets.{dataset_name} entry."
         )
     entry = dict(dataset_yaml["datasets"][dataset_name])
     entry.pop("sasrec", None)
+    entry.pop("gpt2", None)
     tiger_values = dict(dataset_yaml.get("tiger", {}))
     tiger_values.update(dict(entry.pop("tiger", {}) or {}))
     test_eval_batch_size = int(tiger_values.pop("test_eval_batch_size", 64))
@@ -268,14 +263,14 @@ def build_data_config(
     values = {**shared, **entry, **tiger_values}
     values["seed"] = int(seed)
     values["user_hash_mod"] = int(user_hash_mod)
-    values["semantic_id_path"] = semantic_dir / dataset_name / "semantic_ids.json"
-    if args.num_workers is not None:
+    values["semantic_id_path"] = tiger_tokenizer_dir(semantic_dir, dataset_name) / "semantic_ids.json"
+    if getattr(args, "num_workers", None) is not None:
         values["num_workers"] = int(args.num_workers)
-    if args.batch_size is not None:
+    if getattr(args, "batch_size", None) is not None:
         values["batch_size"] = int(args.batch_size)
-    if args.eval_batch_size is not None:
+    if getattr(args, "eval_batch_size", None) is not None:
         values["eval_batch_size"] = int(args.eval_batch_size)
-    if args.test_eval_batch_size is not None:
+    if getattr(args, "test_eval_batch_size", None) is not None:
         test_eval_batch_size = int(args.test_eval_batch_size)
     values["pin_memory"] = bool(values.get("pin_memory", True)) and torch.cuda.is_available()
     values["persistent_workers"] = (
@@ -293,46 +288,18 @@ def build_datamodule(cfg: AmazonReviewDataConfig) -> AmazonReviewDataModule:
     return dm
 
 
-class IndexedDataset(Dataset):
-    """Fallback wrapper carrying the dataset index into each record (the index
-    links a training example to its precomputed logZ entry). The tensorized
-    collator emits ``example_indices`` natively; this covers the rest."""
-
-    def __init__(self, base: Dataset) -> None:
-        self.base = base
-
-    def __len__(self) -> int:
-        return len(self.base)
-
-    def __getitem__(self, idx: int) -> dict[str, Any]:
-        record = dict(self.base[idx])
-        record["example_index"] = int(idx)
-        return record
-
-
-class IndexedCollator:
-    def __init__(self, base) -> None:
-        self.base = base
-
-    def __call__(self, examples: list[dict[str, Any]]) -> dict[str, Any]:
-        batch = self.base(examples)
-        batch["example_indices"] = torch.as_tensor(
-            [int(ex["example_index"]) for ex in examples], dtype=torch.long
-        )
-        return batch
-
-
 def indexed_train_loader(
     dm: AmazonReviewDataModule,
     *,
     shuffle: bool,
     batch_size: int | None = None,
     seed: int | None = None,
+    max_examples: int | None = None,
 ) -> DataLoader:
-    dataset, collate_fn = dm._loader_parts(dm.train_dataset, dm._make_collator())
-    if not isinstance(collate_fn, TensorizedSequenceCollator):
-        dataset = IndexedDataset(dm.train_dataset)
-        collate_fn = IndexedCollator(dm._make_collator())
+    subset = None
+    if max_examples is not None and max_examples < len(dm.train_dataset):
+        subset = torch.arange(max_examples)
+    dataset, collate_fn = create_indexed_parts(dm, subset)
     generator = None
     if shuffle:
         generator = torch.Generator()
@@ -402,8 +369,16 @@ def sft_checkpoint_path(args: argparse.Namespace, dataset_name: str) -> Path:
     return path_from_repo(args.sft_checkpoint_dir) / dataset_name / "best.pt"
 
 
+def tiger_tokenizer_dir(semantic_dir: Path, dataset_name: str) -> Path:
+    directory = semantic_dir / dataset_name
+    # Prefer the mapping archived with the Beauty 2023 TIGER protocol.
+    if dataset_name == "beauty_2023" and (directory / "for_tiger").is_dir():
+        return directory / "for_tiger"
+    return directory
+
+
 def rqvae_checkpoint_path(semantic_dir: Path, dataset_name: str) -> Path:
-    dataset_dir = semantic_dir / dataset_name
+    dataset_dir = tiger_tokenizer_dir(semantic_dir, dataset_name)
     nested = dataset_dir / "rqvae" / "model.pt"
     return nested if nested.is_file() else dataset_dir / "model.pt"
 
@@ -471,7 +446,14 @@ def build_finetune_model(
         raise ValueError(f"TIGER checkpoint {checkpoint_path} lacks model_state_dict.")
     saved_cfg = dict(payload.get("model_config", {}))
     model = build_tiger_model(dm, tiger_cfg, saved_cfg)
+    _load_tiger_weights(model, payload, checkpoint_path, allow_extra=True)
+    return model
 
+
+def _load_tiger_weights(
+    model: TigerModel, payload: Mapping[str, Any], checkpoint_path: Path, *, allow_extra: bool = False
+) -> None:
+    saved_cfg = dict(payload.get("model_config", {}))
     current_cfg = model.config_dict()
     skip_keys = {"num_beams", "num_return_sequences"}  # generation-time knobs
     mismatches = {
@@ -485,9 +467,15 @@ def build_finetune_model(
             "Check tiger_model.yaml / the semantic-ID configuration."
         )
 
-    state_dict = payload["model_state_dict"]
+    state_dict = payload.get("model_state_dict", payload)
+    if "item_semantic_ids" in state_dict and not torch.equal(
+        state_dict["item_semantic_ids"], model.item_semantic_ids.cpu()
+    ):
+        raise ValueError(f"TIGER semantic-ID catalog differs from checkpoint {checkpoint_path}.")
     own_keys = set(model.state_dict().keys())
     dropped = sorted(k for k in state_dict if k not in own_keys)
+    if dropped and not allow_extra:
+        raise ValueError(f"TIGER checkpoint {checkpoint_path} has unexpected parameters: {dropped[:8]}")
     missing = sorted(own_keys - set(state_dict))
     if missing:
         raise ValueError(
@@ -496,7 +484,6 @@ def build_finetune_model(
     model.load_state_dict({k: v for k, v in state_dict.items() if k in own_keys}, strict=True)
     extra = f" (dropped foreign keys: {dropped})" if dropped else ""
     print(f"[init] loaded SFT TIGER weights from {checkpoint_path}{extra}", flush=True)
-    return model
 
 
 def find_sasrec_checkpoint(sasrec_dir: Path) -> Path:
@@ -539,12 +526,21 @@ def sasrec_alignment_check(sasrec: SASRec, dm: AmazonReviewDataModule, device: t
     set would silently scramble the teacher's embedding rows. A well-trained
     teacher must rank the held-out target far better than random.
     """
-    batch = move_batch(next(iter(dm.val_dataloader())), device)
-    scores = sasrec.score_items(batch).float()
-    target = batch["target_item_ids"].long().clamp_max(scores.size(1) - 1)
-    target_scores = scores.gather(1, target.unsqueeze(1))
-    ranks = scores.gt(target_scores).sum(dim=1).float() + 1.0
-    median_rank = float(ranks.median())
+    # Keep the sample stable when a small evaluation batch is used to limit memory.
+    sample_size = 256
+    ranks = []
+    with eval_batch_size(dm, min(dm.cfg.eval_batch_size, sample_size)):
+        for raw in dm.val_dataloader():
+            batch = move_batch(raw, device)
+            scores = sasrec.score_items(batch).float()
+            target = batch["target_item_ids"].long().clamp_max(scores.size(1) - 1)
+            target_scores = scores.gather(1, target.unsqueeze(1))
+            ranks.append(scores.gt(target_scores).sum(dim=1).float() + 1.0)
+            if sum(len(chunk) for chunk in ranks) >= sample_size:
+                break
+    if not ranks:
+        raise ValueError("Cannot check SASRec alignment on an empty validation split.")
+    median_rank = float(torch.cat(ranks)[:sample_size].median())
     vocab = float(scores.size(1))
     print(
         f"[check] SASRec alignment: median target rank {median_rank:,.0f} of {vocab:,.0f} "
@@ -647,22 +643,12 @@ class ItemPriorRatingReward(torch.nn.Module):
         return mult.clamp_min(self.reward_epsilon)
 
 
-class PowerRewardModel(torch.nn.Module):
-    """R -> R**degree (GFlowNet reward sharpness). Elementwise and
-    candidate-set independent, so it stays consistent with the precomputed
-    full-catalog logZ (which is computed from the powered rewards)."""
-
-    def __init__(self, base: torch.nn.Module, degree: float, *, reward_epsilon: float = 1e-6) -> None:
-        super().__init__()
-        self.base = base
-        self.degree = float(degree)
-        self.reward_epsilon = float(reward_epsilon)
-
-    def forward(self, batch: Batch, trajectories: SemanticTrajectoryBatch) -> torch.Tensor:
-        rewards = self.base(batch, trajectories).float()
-        if self.degree == 1.0:
-            return rewards
-        return rewards.clamp_min(0.0).pow(self.degree).clamp_min(self.reward_epsilon)
+def powered_rewards(base: torch.Tensor, degree: float) -> torch.Tensor:
+    """Use identical floors for training candidates and the analytical sum."""
+    base = base.float().clamp_min(GFLOW_REWARD_EPSILON)
+    if degree == 1.0:
+        return base
+    return base.pow(degree).clamp_min(GFLOW_REWARD_EPSILON)
 
 
 class RewardComponentFactory:
@@ -743,8 +729,14 @@ class RewardComponentFactory:
 
     def _build_rating(self) -> torch.nn.Module:
         import pandas as pd
+        import pyarrow.parquet as pq
 
-        frame = pd.read_parquet(self.reviews_path, columns=[self.item_key, "rating"])
+        columns = pq.read_schema(self.reviews_path).names
+        if "rating" not in columns and "overall" not in columns:
+            raise ValueError(f"Missing rating or overall column in {self.reviews_path}")
+        rating_key = "rating" if "rating" in columns else "overall"
+        frame = pd.read_parquet(self.reviews_path, columns=[self.item_key, rating_key])
+        frame = frame.rename(columns={rating_key: "rating"})
         frame = frame.dropna(subset=["rating"])
         if not len(frame):
             raise ValueError(f"no ratings in {self.reviews_path}")
@@ -754,7 +746,8 @@ class RewardComponentFactory:
             grouped["count"] + self.RATING_SHRINKAGE
         )
         residuals = shrunk - global_mean
-        scale = float(residuals.std()) or 1.0
+        scale = float(residuals.std()) if len(residuals) > 1 else 1.0
+        scale = scale or 1.0
         low, high = self.RATING_CLIP
         multipliers = np.exp(self.RATING_BETA * residuals.to_numpy() / scale).clip(low, high)
 
@@ -785,9 +778,9 @@ class RewardComponentFactory:
 
 def sasrec_reward_key(transform: str, temperature: float) -> str:
     """Cache/run key for the sasrec reward; default transform keeps the legacy name."""
-    if transform == "softplus" and abs(float(temperature) - 1.0) < 1e-12:
+    if transform == "softplus" and float(temperature) == 1.0:
         return "sasrec"
-    return f"sasrec_{transform}_T{float(temperature):g}"
+    return f"sasrec_{transform}_T{number_label(temperature)}"
 
 
 def build_reward_model(
@@ -822,23 +815,7 @@ def build_reward_model(
 def load_sft_checkpoint(model: TigerModel, checkpoint_path: Path) -> None:
     """Load SFT TIGER weights into an existing model (strict, arch-checked)."""
     payload = torch.load(checkpoint_path, map_location="cpu")
-    state_dict = payload.get("model_state_dict", payload)
-    saved_cfg = payload.get("model_config", {}) if isinstance(payload, Mapping) else {}
-    current_cfg = model.config_dict()
-    skip_keys = {"num_beams", "num_return_sequences"}  # generation-time knobs
-    mismatches = {
-        key: (saved_cfg[key], current_cfg[key])
-        for key in saved_cfg
-        if key in current_cfg and key not in skip_keys and saved_cfg[key] != current_cfg[key]
-    }
-    if mismatches:
-        raise ValueError(
-            f"TIGER architecture mismatch vs checkpoint {checkpoint_path}: {mismatches}. "
-            "Check the tiger_model.yaml / semantic ID configuration."
-        )
-    model.load_state_dict(state_dict, strict=True)
-    print(f"[init] loaded SFT TIGER weights from {checkpoint_path}", flush=True)
-
+    _load_tiger_weights(model, payload, checkpoint_path)
 
 
 @torch.no_grad()
@@ -892,7 +869,7 @@ def full_catalog_rewards(
     """
     device = item_tokens.device
 
-    if name == "sasrec":
+    if isinstance(reward_model, SASRecRewardModel):
         eps = float(reward_model.cfg.reward_epsilon)
         reward_model.sasrec_model.eval()
         raw = reward_model.sasrec_model.score_items(batch).float()  # [B, item_vocab]
@@ -905,10 +882,6 @@ def full_catalog_rewards(
             rewards[:, ~valid] = eps
         return rewards.clamp_min(eps)
 
-    # Everything else (similarity modes, interaction evidence, multiplicative
-    # combos) is evaluated with the live module itself - exact consistency for
-    # free. The interaction reward's before-t store lookups run on CPU numpy,
-    # so full-catalog precompute pays a per-chunk lookup cost.
     return live_catalog_rewards(
         reward_model, batch, item_tokens=item_tokens, row_to_item=row_to_item,
         chunk_items=chunk_items,
@@ -917,6 +890,8 @@ def full_catalog_rewards(
 
 def select_example_indices(dm: AmazonReviewDataModule, num_users: int) -> list[dict[str, Any]]:
     """Pick example users spread across history lengths; last train prefix per user."""
+    if num_users <= 0:
+        return []
     df = dm.train_dataset.examples
     hist_len = df["history_item_ids"].str.len()
     per_user = (
@@ -962,8 +937,13 @@ def precompute_logz(
     """One pass over the train split. Per (reward, degree) it records, for every
     training example, the full-catalog sum of R**degree - the analytical
     normalizing constant logZ = log(sum of powered rewards)."""
-    loader = indexed_train_loader(dm, shuffle=False, batch_size=batch_size)
     n_examples = len(dm.train_dataset)
+    if max_batches is not None:
+        if max_batches < 1:
+            raise ValueError("--logz-max-batches must be positive.")
+        n_examples = min(n_examples, max_batches * batch_size)
+    loader = indexed_train_loader(dm, shuffle=False, batch_size=batch_size, max_examples=n_examples)
+    example_infos = [info for info in example_infos if info["example_index"] < n_examples]
     example_rows = {info["example_index"]: {} for info in example_infos}
 
     item_tokens = item_tokens.to(device)
@@ -982,13 +962,10 @@ def precompute_logz(
         }
         for key in keys
     }
-    computed = torch.zeros(n_examples, dtype=torch.bool)
 
     start_time = time.time()
     processed = 0
     for batch_idx, raw_batch in enumerate(loader):
-        if max_batches is not None and batch_idx >= max_batches:
-            break
         batch = move_batch(raw_batch, device)
         idx = batch["example_indices"].cpu()
 
@@ -1006,9 +983,11 @@ def precompute_logz(
                 row_to_item=row_to_item,
             ).float()
             for degree in degrees:
-                rewards = base if float(degree) == 1.0 else base.pow(float(degree))
+                rewards = powered_rewards(base, degree)
                 key = run_key(name, degree)
-                reward_sum = rewards.sum(dim=1).clamp_min(1e-12)
+                reward_sum = rewards.sum(dim=1)
+                if not torch.isfinite(reward_sum).all():
+                    raise ValueError(f"Non-finite reward sum for {key}. Check degree and temperature.")
                 log_r = rewards.clamp_min(1e-12).log()
                 entropy = reward_sum.log() - (rewards * log_r).sum(dim=1) / reward_sum
 
@@ -1024,9 +1003,8 @@ def precompute_logz(
 
             for row_pos, example_index in enumerate(idx.tolist()):
                 if example_index in example_rows:
-                    example_rows[example_index][name] = base[row_pos].cpu()
+                    example_rows[example_index][name] = base[row_pos].to("cpu", copy=True)
 
-        computed[idx] = True
         processed += int(idx.numel())
         if batch_idx % 20 == 0:
             rate = processed / max(time.time() - start_time, 1e-6)
@@ -1035,28 +1013,15 @@ def precompute_logz(
                 flush=True,
             )
 
-    partial = bool((~computed).any())
-    if partial:
-        # Smoke runs (--logz-max-batches) leave most entries untouched; fill
-        # them with the mean of the computed ones so lookups stay finite.
-        done = computed.nonzero(as_tuple=True)[0]
-        rest = (~computed).nonzero(as_tuple=True)[0]
-        for key in keys:
-            for field in ("reward_sum", "target_reward", "entropy"):
-                stats[key][field][rest] = float(stats[key][field][done].mean())
-            stats[key]["target_rank"][rest] = -1
-        print(
-            f"[logz] WARNING: only {int(done.numel()):,}/{n_examples:,} examples computed; "
-            "remaining logZ entries filled with the computed mean (smoke mode).",
-            flush=True,
-        )
+    if processed != n_examples:
+        raise RuntimeError(f"Computed {processed} normalizers, expected {n_examples}.")
 
     payload: dict[str, Any] = {
         "num_examples": n_examples,
         "rewards": {},
         "example_infos": example_infos,
         "example_rows": example_rows,
-        "partial": partial,
+        "partial": n_examples < len(dm.train_dataset),
     }
     for key in keys:
         reward_sum = stats[key]["reward_sum"]
@@ -1070,10 +1035,37 @@ def precompute_logz(
     return payload
 
 
+def reward_cache_identity(
+    dm: AmazonReviewDataModule,
+    teacher_path: Path,
+    transform: str,
+    temperature: float,
+    *extra_files: Path,
+) -> dict[str, Any]:
+    """Invalidate old sums if the split, catalog, teacher or reward inputs change."""
+    cfg = dm.cfg
+    paths = [cfg.reviews_path, cfg.metadata_path, cfg.semantic_id_path, teacher_path, *extra_files]
+    inputs = {}
+    for path in paths:
+        if path is not None and Path(path).is_file():
+            stat = Path(path).stat()
+            inputs[str(Path(path).resolve())] = (stat.st_size, stat.st_mtime_ns)
+    return {
+        "version": 2,
+        "inputs": inputs,
+        "data": {field.name: str(getattr(cfg, field.name)) for field in fields(cfg)
+                 if field.name not in {"batch_size", "eval_batch_size", "num_workers",
+                                       "persistent_workers", "pin_memory"}},
+        "transform": transform,
+        "temperature": temperature,
+    }
+
+
 def load_or_compute_logz(
     cache_path: Path,
     *,
     recompute: bool,
+    cache_identity: dict[str, Any],
     dm: AmazonReviewDataModule,
     reward_names: list[str],
     reward_models: Mapping[str, torch.nn.Module],
@@ -1087,13 +1079,16 @@ def load_or_compute_logz(
     max_batches: int | None = None,
 ) -> dict[str, Any]:
     if max_batches is not None:
-        # Smoke mode computes a partial table and never touches the cache.
-        return precompute_logz(
+        # Keep smoke artifacts local to the run, separate from the full cache.
+        payload = precompute_logz(
             dm, list(reward_names), reward_models, list(degrees),
             item_tokens=item_tokens, row_to_item=row_to_item, item_to_row=item_to_row,
             device=device, batch_size=batch_size, example_infos=example_infos,
             max_batches=max_batches,
         )
+        cache_path.parent.mkdir(parents=True, exist_ok=True)
+        torch.save(payload, cache_path)
+        return payload
 
     wanted_examples = {info["example_index"] for info in example_infos}
     wanted_keys = {run_key(name, deg) for name in reward_names for deg in degrees}
@@ -1101,7 +1096,9 @@ def load_or_compute_logz(
     compute_names = list(reward_names)
     if cache_path.exists():
         payload = torch.load(cache_path, map_location="cpu")
-        if int(payload.get("num_examples", -1)) == len(dm.train_dataset) and not payload.get("partial"):
+        if (payload.get("identity") == cache_identity
+                and int(payload.get("num_examples", -1)) == len(dm.train_dataset)
+                and not payload.get("partial")):
             existing = payload
             cached_rows = payload.get("example_rows", {})
             examples_ok = wanted_examples.issubset(set(cached_rows.keys()))
@@ -1132,7 +1129,7 @@ def load_or_compute_logz(
                     flush=True,
                 )
         else:
-            print(f"[logz] cache {cache_path} has a different/partial train split; recomputing", flush=True)
+            print(f"[logz] cache {cache_path} has different inputs or a partial split; recomputing", flush=True)
 
     new_payload = precompute_logz(
         dm,
@@ -1160,6 +1157,7 @@ def load_or_compute_logz(
     else:
         payload = new_payload
     cache_path.parent.mkdir(parents=True, exist_ok=True)
+    payload["identity"] = cache_identity
     torch.save(payload, cache_path)
     print(f"[logz] saved logZ cache to {cache_path}", flush=True)
     return payload
@@ -1168,35 +1166,61 @@ def load_or_compute_logz(
 # --------------------------------------------------------------------------- #
 # Method pieces: precomputed logZ + monitor-friendly SFT metrics
 # --------------------------------------------------------------------------- #
-class PrecomputedLogZ(torch.nn.Module):
-    """LogZ lookup table indexed by ``batch['example_indices']``.
+class AmazonRewardCache:
+    """TB cache with one powered sum per context and pointwise candidate lookup.
 
-    logZ(context) = log(sum over the full catalog of R(item | context)**degree),
-    precomputed offline. It carries no trainable parameters, so the TB loss
-    only shapes the policy (TIGER token probabilities). Validation batches have
-    no train example indices; they fall back to the mean logZ, which only
-    affects diagnostic metrics.
+    Reuse the same indexed collator as the training loader. The dataset holds
+    the history and target factors. The frozen teacher and item tables reconstruct
+    just the selected columns, including after the training rows are shuffled.
     """
 
-    def __init__(self, log_z_values: torch.Tensor) -> None:
-        super().__init__()
-        self.register_buffer("log_z_values", log_z_values.float())
-        self.register_buffer("log_z_mean", log_z_values.float().mean())
+    def __init__(self, dm, reward_model, reward_sum: torch.Tensor, degree: float):
+        if reward_sum.ndim != 1 or not 0 < len(reward_sum) <= len(dm.train_dataset):
+            raise ValueError("Expected one reward sum per training example in the selected split.")
+        if not torch.isfinite(reward_sum).all() or (reward_sum <= 0).any():
+            raise ValueError("Cached reward sums must be finite and positive.")
+        _, self.collate = create_indexed_parts(dm, None)
+        self.item_tokens = semantic_item_tokens(dm)
+        self.row_to_item = semantic_row_to_item_id(dm)
+        self.item_to_row = item_id_to_semantic_row(dm)
+        self.reward_model = reward_model.eval()
+        self.device = None
+        self.reward_sum = reward_sum.cpu()
+        self.degree = degree
 
-    def forward(self, batch: Batch) -> torch.Tensor:
-        indices = batch.get("example_indices")
-        if torch.is_tensor(indices):
-            idx = indices.long()
-            if int(idx.min()) < 0 or int(idx.max()) >= self.log_z_values.numel():
-                raise IndexError(
-                    f"example_indices out of range for precomputed logZ table "
-                    f"({self.log_z_values.numel()} entries)."
-                )
-            return self.log_z_values[idx]
-        user_ids = batch.get("user_ids")
-        if torch.is_tensor(user_ids):
-            return self.log_z_mean.expand(user_ids.size(0))
-        return self.log_z_mean
+    @torch.no_grad()
+    def select_candidates(self, indices, candidate_rows, device, *, include_full=False):
+        if include_full:
+            raise ValueError("The Amazon ablation cache supports sampled TB only.")
+        idx = indices.detach().cpu().long()
+        if (idx < 0).any() or (idx >= len(self.reward_sum)).any():
+            raise IndexError("Training example outside the precomputed reward cache.")
+        rows = candidate_rows.detach().cpu().long()
+        if idx.ndim != 1 or rows.ndim != 2 or rows.size(0) != idx.numel():
+            raise ValueError("Expected one row of candidates per training index.")
+        batch = self.collate(idx.tolist())
+        # The cache API uses -1 for a positive without an explicit catalog row.
+        targets = self.item_to_row[batch["target_item_ids"]]
+        rows = torch.where(rows == -1, targets[:, None], rows)
+        if (rows < 0).any() or (rows >= len(self.row_to_item)).any():
+            raise IndexError("Missing or invalid Amazon semantic catalog row.")
+        if device != self.device:
+            self.reward_model.to(device)
+            self.device = device
+        batch = move_batch(batch, device)
+        ids = self.row_to_item[rows].to(device)
+        tokens = self.item_tokens[rows].to(device)
+        trajectories = SemanticTrajectoryBatch(
+            candidate_token_ids=tokens,
+            candidate_token_mask=torch.ones_like(tokens, dtype=torch.bool),
+            candidate_item_row_ids=rows.to(device),
+            is_positive=ids.eq(batch["target_item_ids"][:, None]),
+            extra={"candidate_item_ids": ids},
+        )
+        # Precomputation runs in float32 even when the student uses AMP.
+        with torch.autocast(device_type=device.type, enabled=False):
+            rewards = powered_rewards(self.reward_model(batch, trajectories), self.degree)
+        return rewards, self.reward_sum[idx].to(device), None
 
 
 class AliasedSFTMethod(SFTMethod):
@@ -1227,13 +1251,15 @@ class AliasedSFTMethod(SFTMethod):
 def build_gflow_method(
     *,
     reward_model: torch.nn.Module,
-    sampler: SemanticIDCandidateSampler,
-    log_z: torch.Tensor,
+    sampler: CurriculumSampler,
+    reward_sum: torch.Tensor,
+    cache_path: Path,
+    dm: AmazonReviewDataModule,
+    degree: float = 1.0,
     tiger_cfg: Mapping[str, Any],
     gflow_weight: float,
-    num_negatives: int,
-    include_positive: bool = True,
     val_topk: int = 1,
+    method_cls: type[GFlowMethod] = GFlowMethod,
 ) -> GFlowMethod:
     # val_topk sets the validation-generation depth (beam K, monitor ndcg@K);
     # it is derived from the trainer YAML's monitor key unless --val-topk is given.
@@ -1243,18 +1269,12 @@ def build_gflow_method(
         objective="tb",
         sft_weight=1.0,
         gflow_weight=float(gflow_weight),
-        logz_context="global",  # placeholder; replaced by PrecomputedLogZ below
-        num_negative_samples=int(num_negatives),
-        include_positive=bool(include_positive),
-        reward_epsilon=1e-6,
-        compute_train_metrics=False,
-        compute_eval_metrics=True,
-        compute_token_metrics=True,
-        evaluate_generation=True,
-        generation_topk=(val_k,),
-        generation_num_beams=val_k,
-        generation_num_return_sequences=val_k,
-        generation_constrain_valid_sequences=constrain,
+        reward_cache_path=str(cache_path),
+        reward_cache_power=degree,
+        candidate_sampler="sasrec",
+        num_negative_samples=sampler.cfg.num_negatives,
+        num_random_negatives=sampler.num_random_negatives,
+        easy_negative_steps=sampler.cfg.curriculum_steps,
     )
     sft_cfg = SFTConfig(
         compute_train_metrics=False,
@@ -1267,15 +1287,35 @@ def build_gflow_method(
         generation_num_return_sequences=val_k,
         generation_constrain_valid_sequences=constrain,
     )
-    method = GFlowMethod(
+    method = method_cls(
         gflow_cfg,
         candidate_sampler=sampler,
-        reward_model=reward_model,
         sft_method=AliasedSFTMethod(sft_cfg),
     )
-    # Analytical, fixed logZ (logZ = log sum of powered catalog rewards).
-    method.log_z_model = PrecomputedLogZ(log_z)
+    method._reward_cache = AmazonRewardCache(dm, reward_model, reward_sum, degree)
     return method
+
+
+class CurriculumSampler(SemanticIDCandidateSampler):
+    """Reserve part of the negative budget for distinct uniform draws."""
+
+    def __init__(self, *args, num_random_negatives: int, **kwargs):
+        super().__init__(*args, **kwargs)
+        if not 0 <= num_random_negatives <= self.cfg.num_negatives:
+            raise ValueError("--num-random-negatives must be between 0 and --num-negatives.")
+        self.num_random_negatives = num_random_negatives
+
+    def _sample_rows(self, batch, *, allowed, neg_k, generator, **kwargs):
+        n = self.num_random_negatives
+        if n == neg_k:
+            return self._draw(allowed.float(), n, generator)
+        rows = super()._sample_rows(
+            batch, allowed=allowed, neg_k=neg_k - n, generator=generator, **kwargs
+        )
+        if not n:
+            return rows
+        remaining = self._scatter_exclude(allowed, rows)
+        return torch.cat([rows, self._draw(remaining.float(), n, generator)], dim=1)
 
 
 def build_curriculum_sampler(
@@ -1286,11 +1326,13 @@ def build_curriculum_sampler(
     curriculum_steps: int,
     include_positive: bool = True,
     exclude_history: bool = True,
-) -> SemanticIDCandidateSampler:
-    return SemanticIDCandidateSampler(
+    num_negatives: int = 3,
+    num_random_negatives: int = 0,
+) -> CurriculumSampler:
+    return CurriculumSampler(
         CandidateSamplerConfig(
             mode="curriculum",
-            num_negatives=3,
+            num_negatives=num_negatives,
             include_positive=bool(include_positive),
             exclude_history=bool(exclude_history),
             curriculum_steps=int(curriculum_steps),
@@ -1299,6 +1341,7 @@ def build_curriculum_sampler(
         item_semantic_ids=model.item_semantic_ids.detach().cpu(),
         item_id_to_semantic_row=restrict_mapping_to_scorer_vocab(item_to_row, sasrec),
         scorer=sasrec,
+        num_random_negatives=num_random_negatives,
     )
 
 
@@ -1426,7 +1469,7 @@ def plot_reward_distributions(
                 if stats is None:
                     continue
                 annotation_lines.append(
-                    f"d={degree:g}: logZ={float(stats['log_z'][idx]):.2f} "
+                    f"d={number_label(degree)}: logZ={float(stats['log_z'][idx]):.2f} "
                     f"eff={float(np.exp(stats['entropy'][idx])):,.0f}"
                 )
             first_stats = logz_payload["rewards"].get(run_key(name, degrees[0]))
@@ -1642,7 +1685,8 @@ def run_single(
     dm: AmazonReviewDataModule,
     sasrec: SASRec,
     base_reward_model: torch.nn.Module,
-    log_z: torch.Tensor,
+    reward_sum: torch.Tensor,
+    cache_path: Path,
     item_to_row: torch.Tensor,
     test_eval_batch_size: int,
     cfgs: Mapping[str, Mapping[str, Any]],
@@ -1655,28 +1699,26 @@ def run_single(
     tag = f"{dataset_name}/{key}/seed{train_seed}"
 
     model = build_finetune_model(dm, tiger_cfg, sft_checkpoint_path(args, dataset_name))
-    reward_model = (
-        base_reward_model
-        if float(degree) == 1.0
-        else PowerRewardModel(base_reward_model, float(degree))
-    )
-
+    log_z = reward_sum.log()
     sampler = build_curriculum_sampler(
         sasrec=sasrec,
         model=model,
         item_to_row=item_to_row,
         curriculum_steps=args.easy_negative_steps,
+        num_negatives=args.num_negatives,
+        num_random_negatives=args.num_random_negatives,
         include_positive=not args.tb_exclude_positive,
     )
     val_topk, monitor = resolve_val_topk(args, trainer_cfg_yaml)
     method = build_gflow_method(
-        reward_model=reward_model,
+        reward_model=base_reward_model,
         sampler=sampler,
-        log_z=log_z,
+        reward_sum=reward_sum,
+        cache_path=cache_path,
+        dm=dm,
+        degree=degree,
         tiger_cfg=tiger_cfg,
         gflow_weight=args.gflow_weight,
-        num_negatives=args.num_negatives,
-        include_positive=not args.tb_exclude_positive,
         val_topk=val_topk,
     )
 
@@ -1724,7 +1766,8 @@ def run_single(
         "gflow": method.cfg.to_dict(),
         "sampler": {
             "type": "sasrec_curriculum",
-            "num_negatives": 3,
+            "num_negatives": args.num_negatives,
+            "num_random_negatives": args.num_random_negatives,
             "include_positive": not args.tb_exclude_positive,
             "curriculum_steps": int(args.easy_negative_steps),
         },
@@ -1735,7 +1778,7 @@ def run_single(
         "logz": {
             "source": "analytical_full_catalog_powered_reward_sum",
             "mean": float(log_z.mean()),
-            "std": float(log_z.std()),
+            "std": float(log_z.std(unbiased=False)),
             "min": float(log_z.min()),
             "max": float(log_z.max()),
         },
@@ -1749,7 +1792,8 @@ def run_single(
     write_json(run_dir / "resolved_config.json", resolved)
 
     print(f"[{tag}] starting fine-tuning: epochs={max_epochs}, device={device}", flush=True)
-    fit = trainer.fit(indexed_train_loader(dm, shuffle=True, seed=train_seed), dm.val_dataloader())
+    train_loader = indexed_train_loader(dm, shuffle=True, seed=train_seed, max_examples=len(reward_sum))
+    fit = trainer.fit(train_loader, dm.val_dataloader())
     write_json(run_dir / "training_history.json", {"history": fit.state.history})
 
     checkpoint_for_test = fit.best_checkpoint_path or fit.last_checkpoint_path
@@ -1929,15 +1973,15 @@ def parse_args() -> argparse.Namespace:
     p.add_argument("--num-negatives", type=int, default=3,
                    help="Negatives per context from the curriculum sampler (experiment spec: 3)")
     p.add_argument("--easy-negative-steps", type=int, default=10000,
-                   help="Curriculum: easy (low-SASRec-score) negatives for this many steps, then hard")
+                   help="Curriculum: ramp from easy to hard negatives over this many steps")
     p.add_argument("--num-random-negatives", type=int, default=0,
                    help="Of the negatives, keep this many uniform-random (0 = pure curriculum)")
     p.add_argument("--gflow-weight", type=float, default=0.25,
                    help="TB loss weight next to sft_weight=1 (experiment spec: 0.25)")
     p.add_argument("--reward-transform", choices=list(TB_SAFE_SASREC_TRANSFORMS), default="softplus",
-                   help="SASRec score -> reward transform (changing it requires --recompute-logz)")
+                   help="SASRec score -> reward transform")
     p.add_argument("--reward-temperature", type=float, default=1.0,
-                   help="Temperature for the SASRec reward transform (changing it requires --recompute-logz)")
+                   help="Temperature for the SASRec reward transform")
     p.add_argument("--tb-exclude-positive", action="store_true",
                    help="TB candidates are negatives only; SFT alone owns the target (avoids TB/SFT conflict)")
     p.add_argument("--lr", type=float, default=None,
@@ -1949,10 +1993,23 @@ def parse_args() -> argparse.Namespace:
     p.add_argument("--num-example-users", type=int, default=4)
     p.add_argument("--logz-batch-size", type=int, default=512)
     p.add_argument("--logz-max-batches", type=int, default=None,
-                   help="Smoke mode: only precompute logZ for this many batches (cache is bypassed)")
+                   help="Smoke mode: compute logZ and train on this many initial logZ batches only")
     p.add_argument("--skip-training", action="store_true", help="Only precompute logZ and produce plots")
     p.add_argument("--skip-baseline", action="store_true", help="Skip test evaluation of the raw SFT checkpoint")
-    return p.parse_args()
+    args = p.parse_args()
+    if any(not np.isfinite(d) or d <= 0 for d in args.reward_degrees):
+        p.error("--reward-degrees must be finite and positive")
+    if len(set(args.reward_degrees)) != len(args.reward_degrees):
+        p.error("--reward-degrees contains duplicates")
+    if args.logz_batch_size <= 0 or (args.logz_max_batches is not None and args.logz_max_batches <= 0):
+        p.error("--logz-batch-size and --logz-max-batches must be positive")
+    if not np.isfinite(args.reward_temperature) or args.reward_temperature <= 0:
+        p.error("--reward-temperature must be finite and positive")
+    if not 0 <= args.num_random_negatives <= args.num_negatives:
+        p.error("expected 0 <= --num-random-negatives <= --num-negatives")
+    if not args.num_negatives and args.tb_exclude_positive:
+        p.error("TB requires at least one candidate")
+    return args
 
 
 def main() -> int:
@@ -2028,9 +2085,8 @@ def main() -> int:
         row_to_item = semantic_row_to_item_id(dm)
         item_to_row = item_id_to_semantic_row(dm)
 
-        sasrec = load_sasrec_teacher(
-            find_sasrec_checkpoint(path_from_repo(args.sasrec_checkpoint_dir) / dataset_name), dm
-        )
+        teacher_path = find_sasrec_checkpoint(path_from_repo(args.sasrec_checkpoint_dir) / dataset_name)
+        sasrec = load_sasrec_teacher(teacher_path, dm)
         sasrec.to(device)
         sasrec_alignment_check(sasrec, dm, device)
 
@@ -2062,8 +2118,15 @@ def main() -> int:
         example_infos = select_example_indices(dm, args.num_example_users)
         print(f"[{dataset_name}] example users for plots: {example_infos}", flush=True)
 
+        cache_path = path_from_repo(args.logz_cache_dir) / f"{dataset_name}.pt"
+        if args.logz_max_batches is not None:
+            cache_path = out_root / dataset_name / "smoke_logz.pt"
         logz_payload = load_or_compute_logz(
-            path_from_repo(args.logz_cache_dir) / f"{dataset_name}.pt",
+            cache_path,
+            cache_identity=reward_cache_identity(
+                dm, teacher_path, args.reward_transform, args.reward_temperature,
+                factory.rqvae_model_path, factory.embeddings_path,
+            ),
             recompute=args.recompute_logz,
             dm=dm,
             reward_names=reward_names,
@@ -2093,7 +2156,7 @@ def main() -> int:
                 block = logz_payload["rewards"][key]
                 print(
                     f"[{dataset_name}] logZ[{key}]: mean={float(block['log_z'].mean()):.3f} "
-                    f"std={float(block['log_z'].std()):.3f} "
+                    f"std={float(block['log_z'].std(unbiased=False)):.3f} "
                     f"min={float(block['log_z'].min()):.3f} max={float(block['log_z'].max()):.3f}",
                     flush=True,
                 )
@@ -2143,7 +2206,8 @@ def main() -> int:
                             dm=dm,
                             sasrec=sasrec,
                             base_reward_model=reward_models[reward_name],
-                            log_z=logz_payload["rewards"][key]["log_z"],
+                            reward_sum=logz_payload["rewards"][key]["reward_sum"],
+                            cache_path=cache_path,
                             item_to_row=item_to_row,
                             test_eval_batch_size=test_eval_batch_size,
                             cfgs=cfgs,
@@ -2170,7 +2234,7 @@ def main() -> int:
 
         val_topk, _ = resolve_val_topk(args, cfgs["trainer"])
         for degree in degrees:
-            suffix = f"__deg{degree:g}"
+            suffix = f"__deg{number_label(degree)}"
             histories_d = {
                 key.split("__deg")[0]: history
                 for key, history in histories.items()
@@ -2179,8 +2243,8 @@ def main() -> int:
             if histories_d:
                 plot_training_curves(
                     histories_d,
-                    plots_dir / f"training_curves_{dataset_name}_deg{degree:g}.png",
-                    f"GFlow fine-tuning by reward — {dataset_name}, degree {degree:g}",
+                    plots_dir / f"training_curves_{dataset_name}_deg{number_label(degree)}.png",
+                    f"GFlow fine-tuning by reward — {dataset_name}, degree {number_label(degree)}",
                     val_topk,
                 )
 

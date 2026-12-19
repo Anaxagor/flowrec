@@ -18,6 +18,7 @@ from typing import Any, Mapping
 import numpy as np
 import torch
 import yaml
+from torch.utils.data import DataLoader
 
 try:
     torch.multiprocessing.set_sharing_strategy("file_system")
@@ -29,6 +30,8 @@ if str(PROJECT_ROOT) not in sys.path:
     sys.path.insert(0, str(PROJECT_ROOT))
 
 from flowrec.data.datamodule import AmazonReviewDataConfig, AmazonReviewDataModule
+from flowrec.data.dense_prefix import dense_prefix_signature
+from flowrec.data.indexed_batches import create_indexed_parts
 from flowrec.data.yambda import YambdaDataConfig, YambdaDataModule
 from flowrec.candidates.sampler import (
     CandidateSamplerConfig,
@@ -39,10 +42,8 @@ from flowrec.ft_methods.gflow.config import GFlowConfig
 from flowrec.ft_methods.gflow.method import GFlowMethod
 from flowrec.ft_methods.sft.config import SFTConfig
 from flowrec.ft_methods.sft.method import SFTMethod
-from flowrec.models.sasrec import SASRec, SASRecConfig
+from flowrec.models.base import Batch
 from flowrec.models.gpt2 import GPT2RecModel
-from flowrec.rewards.mix import MultiplicativeRewardModel
-from flowrec.rewards.sasrec import SASRecRewardConfig, SASRecRewardModel
 from flowrec.training.loggers import (
     CompositeExperimentLogger,
     CometExperimentLogger,
@@ -51,6 +52,7 @@ from flowrec.training.loggers import (
     write_safe_markdown_summary,
 )
 from flowrec.training.trainer import Trainer, TrainerConfig
+from scripts.run_tiger import build_sasrec_teacher_model, item_id_to_semantic_row
 
 
 LOGGER = logging.getLogger("flowrec.run_gpt2")
@@ -102,7 +104,7 @@ def parse_args() -> argparse.Namespace:
         "--config-dir",
         type=Path,
         default=DEFAULT_STANDARD_CONFIG_DIR,
-        help="Directory containing dataset_amazon.yaml, dataset_yambda.yaml and trainer.yaml.",
+        help="Directory containing dataset_amazon.yaml, dataset_yambda.yaml and trainer_gpt2.yaml.",
     )
     parser.add_argument(
         "--model-config",
@@ -119,6 +121,10 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument("--run-name", type=str, default=None)
     parser.add_argument("--device", type=str, default=None, help="e.g. cpu, cuda, cuda:0")
     parser.add_argument("--method", choices=["sft", "gflow"], default=None)
+    parser.add_argument(
+        "--reward-cache-path", type=Path,
+        help="Training cache from precompute_reward_cache.py for one dataset. Implies --method gflow.",
+    )
     parser.add_argument("--max-epochs", type=int, default=None)
     parser.add_argument("--max-steps", type=int, default=None)
     parser.add_argument(
@@ -126,7 +132,12 @@ def parse_args() -> argparse.Namespace:
         action="store_true",
         help="Do not add timestamp/hash to the sweep directory.",
     )
-    return parser.parse_args()
+    args = parser.parse_args()
+    if args.reward_cache_path is not None:
+        if args.dataset == "all" or args.method == "sft":
+            parser.error("--reward-cache-path requires a single dataset and method gflow")
+        args.method = "gflow"
+    return args
 
 
 def main() -> None:
@@ -140,7 +151,8 @@ def main() -> None:
     model_yaml = load_yaml(model_config_path)
     amazon_yaml = load_yaml(config_dir / "dataset_amazon.yaml")
     yambda_yaml = load_yaml(config_dir / "dataset_yambda.yaml")
-    trainer_yaml = load_yaml_optional(config_dir / "trainer.yaml")
+    trainer_path = config_dir / "trainer_gpt2.yaml"
+    trainer_yaml = load_yaml_optional(trainer_path if trainer_path.is_file() else config_dir / "trainer.yaml")
 
     datasets = resolve_dataset_names(args.dataset)
     configured_seeds = model_yaml.get("defaults", {}).get("seeds", DEFAULT_SEEDS)
@@ -159,6 +171,7 @@ def main() -> None:
             yambda_yaml=yambda_yaml,
             trainer_yaml=trainer_yaml,
             method_override=args.method,
+            reward_cache_path=args.reward_cache_path,
         )
         if args.max_epochs is not None:
             sweep_config_preview.setdefault("training", {})["max_epochs"] = int(args.max_epochs)
@@ -189,6 +202,7 @@ def main() -> None:
                 yambda_yaml=yambda_yaml,
                 trainer_yaml=trainer_yaml,
                 method_override=args.method,
+                reward_cache_path=args.reward_cache_path,
             )
             if args.max_epochs is not None:
                 config.setdefault("training", {})["max_epochs"] = int(args.max_epochs)
@@ -251,7 +265,6 @@ def run_one_seed(
 
     # Dataloaders are intentionally created after any optional semantic-ID
     # transformation so collators and model see exactly the same token mapping.
-    train_loader = data.train_dataloader()
     val_loader = data.val_dataloader()
     test_loader = build_test_dataloader(data, config)
 
@@ -277,9 +290,9 @@ def run_one_seed(
         config,
         model,
         data=data,
-        train_loader=train_loader,
         config_path=model_config_path,
     )
+    train_loader = build_train_dataloader(data, method)
     popularity_lookup = build_semantic_popularity_lookup(data)
     method = GenerationMetricAdapter(
         method,
@@ -544,6 +557,7 @@ def build_experiment_config(
     yambda_yaml: Mapping[str, Any],
     trainer_yaml: Mapping[str, Any],
     method_override: str | None,
+    reward_cache_path: Path | None = None,
 ) -> dict[str, Any]:
     defaults = dict(model_yaml.get("defaults", {}))
     profiles = model_yaml.get("datasets", {})
@@ -575,7 +589,7 @@ def build_experiment_config(
             "run_validation_at_start": False,
             "save_best": True,
             "save_last": True,
-            "monitor": "val/sft/ndcg@10",
+            "monitor": f"val/sft/generation_ndcg@{10 if 10 in ks else max(ks)}",
             "monitor_mode": "max",
             "early_stopping_patience": 10,
             "early_stopping_mode": "best",
@@ -604,15 +618,17 @@ def build_experiment_config(
     method_name = str(method_override or profile.get("method", defaults.get("method", "sft"))).lower()
     if method_name not in {"sft", "gflow"}:
         raise ValueError(f"Unsupported GPT-2 method {method_name!r}.")
-    method_cfg = {"name": method_name}
-    method_cfg.update(dict(defaults.get("method_config", {})))
-    method_cfg.update(dict(profile.get("method_config", {})))
+    method_cfg = deep_merge(defaults.get("method_config", {}), profile.get("method_config", {}))
+    method_cfg["name"] = method_name
+    if reward_cache_path is not None:
+        method_cfg["reward_cache_path"] = str(reward_cache_path)
+    if method_name == "gflow" and not method_cfg.get("reward_cache_path"):
+        raise ValueError("GFlow requires --reward-cache-path or method_config.reward_cache_path.")
 
     semantic_dir = profile.get("semantic_ids_dir")
     if semantic_dir is None:
         semantic_dir = (
             PROJECT_ROOT
-            / "flowrec"
             / "datasets"
             / "semantic_ids"
             / "exp1-standard_params"
@@ -645,9 +661,9 @@ def build_experiment_config(
 
     dataset_cfg.update(
         {
-            "train_example_layout": "dense_causal",
-            "train_window_len": None,
-            "train_window_stride": None,
+            # A cache row describes a single target, not an entire causal window.
+            "train_example_layout": "prefix_target" if method_name == "gflow" else "dense_causal",
+            "train_prefix_from_dense": method_name == "gflow" and bool(dataset_cfg.get("train_prefix_from_dense")),
             "history_padding": "right",
             "include_raw_in_batch": False,
         }
@@ -719,7 +735,10 @@ def build_data_config(
     model = dict(config.get("model", {}))
     base = PROJECT_ROOT
     max_history_len = int(dataset.get("max_history_len", 20))
-    train_example_layout = str(dataset.get("train_example_layout", "dense_causal"))
+    is_gflow = str(config.get("method", {}).get("name", "sft")).lower() == "gflow"
+    train_example_layout = str(dataset.get("train_example_layout", "prefix_target" if is_gflow else "dense_causal"))
+    if is_gflow and train_example_layout != "prefix_target":
+        raise ValueError("GPT-2 GFlow requires one prefix_target example per reward-cache row.")
     train_window_len = dataset.get("train_window_len")
     if train_example_layout == "dense_causal" and train_window_len is None:
         train_window_len = max_history_len
@@ -737,6 +756,8 @@ def build_data_config(
         allowed_event_types = dataset.get("allowed_event_types")
         return YambdaDataConfig(
             interactions_path=resolve_optional_path(data.get("interactions_path"), base=base),
+            embeddings_path=resolve_optional_path(data.get("embeddings_path", dataset.get("embeddings_path")), base=base),
+            drop_items_missing_embedding=bool(dataset.get("drop_items_missing_embedding", True)),
             semantic_id_path=semantic_id_path,
             use_hf=bool(dataset.get("use_hf", data.get("use_hf", False))),
             hf_dataset_name=str(dataset.get("hf_dataset_name", data.get("hf_dataset_name", "yandex/yambda"))),
@@ -771,6 +792,7 @@ def build_data_config(
             split_strategy=dataset.get("split_strategy", "leave_one_out"),
             min_history_len=int(dataset.get("min_history_len", 1)),
             train_example_layout=train_example_layout,
+            train_prefix_from_dense=bool(dataset.get("train_prefix_from_dense", False)),
             train_window_len=train_window_len,
             train_window_stride=train_window_stride,
             train_all_prefixes=bool(dataset.get("train_all_prefixes", True)),
@@ -827,6 +849,7 @@ def build_data_config(
         split_strategy=dataset.get("split_strategy", "leave_one_out"),
         min_history_len=int(dataset.get("min_history_len", 1)),
         train_example_layout=train_example_layout,
+        train_prefix_from_dense=bool(dataset.get("train_prefix_from_dense", False)),
         train_window_len=train_window_len,
         train_window_stride=train_window_stride,
         train_all_prefixes=bool(dataset.get("train_all_prefixes", True)),
@@ -1213,13 +1236,75 @@ def load_yaml_optional(path: Path) -> dict[str, Any]:
     return load_yaml(path)
 
 
+class GPT2GFlowMethod(GFlowMethod):
+    """GPT-2 scores candidates from the original prompt without encoder states."""
+
+    def _candidate_scoring_batch(self, batch: Batch, model_output: Any) -> Batch:
+        return dict(batch)
+
+
+def build_train_dataloader(
+    data: AmazonReviewDataModule | YambdaDataModule, method: FlowRecMethod,
+) -> DataLoader:
+    if not isinstance(method, GFlowMethod):
+        return data.train_dataloader()
+
+    # Match the subset and its original ordering before shuffling cache positions.
+    from scripts.precompute_reward_cache import subset_indices
+
+    cache = method._get_reward_cache()
+    manifest = cache.manifest
+    if manifest.get("split", "train") != "train":
+        raise ValueError("GPT-2 GFlow requires a training reward cache.")
+    cfg = data.cfg
+    if manifest.get("training_context") != dense_prefix_signature(asdict(cfg)):
+        raise ValueError("Reward cache and training examples use different prefix contexts.")
+    cached_history_len = manifest.get("data_config", {}).get("max_history_len")
+    if cached_history_len is not None and int(cached_history_len) != cfg.max_history_len:
+        raise ValueError("Reward cache and training examples use different max_history_len.")
+    source = subset_indices(
+        data.train_dataset,
+        per_user_last_n=manifest.get("per_user_last_n"),
+        per_user_random_n=manifest.get("per_user_random_n"),
+        per_user_random_seed=manifest.get("per_user_random_seed") or 0,
+        per_user_pool_last_n=manifest.get("per_user_pool_last_n"),
+    )
+    size = len(data.train_dataset) if source is None else len(source)
+    if cache.num_examples != size:
+        raise ValueError(f"Reward cache has {cache.num_examples} rows for {size} training examples.")
+
+    # A cache from another seed, catalog or split can have exactly the same size.
+    # Compare the target rows without materializing the full reward matrix.
+    targets = data.train_dataset.examples["target_item_id"].to_numpy()
+    if source is not None:
+        targets = targets[source]
+    item_rows = method.candidate_sampler.item_id_to_semantic_row
+    cursor = 0
+    for shard in sorted(cache.shards, key=lambda part: part.start):
+        if shard.start != cursor or shard.full_rewards.size(1) != len(data.semantic_ids):
+            raise ValueError("Reward cache has noncontiguous rows or a different catalog size.")
+        expected = item_rows[torch.as_tensor(targets[shard.start:shard.stop], dtype=torch.long)]
+        if not torch.equal(expected, shard.target_rows):
+            raise ValueError(f"Reward cache targets differ from the training split at shard {shard.start}.")
+        cursor = shard.stop
+    if cursor != size:
+        raise ValueError("Reward cache shards do not cover the training examples.")
+
+    dataset, collate = create_indexed_parts(data, source)
+    return DataLoader(
+        dataset, batch_size=cfg.batch_size, shuffle=True, collate_fn=collate,
+        num_workers=cfg.num_workers, pin_memory=cfg.pin_memory,
+        persistent_workers=cfg.persistent_workers and cfg.num_workers > 0,
+        drop_last=cfg.train_drop_last, generator=torch.Generator().manual_seed(cfg.seed),
+    )
+
 
 def build_method(
     config: Mapping[str, Any],
     model: GPT2RecModel,
     *,
     data: AmazonReviewDataModule | YambdaDataModule,
-    train_loader,
+    train_loader=None,
     config_path: Path,
 ) -> FlowRecMethod:
     training = dict(config.get("training", {}))
@@ -1239,7 +1324,7 @@ def build_method(
         int(k)
         for k in training.get(
             "generation_topk",
-            [5, 10, min(20, generation_num_return_sequences)],
+            [k for k in DEFAULT_KS if k <= generation_num_return_sequences] or [generation_num_return_sequences],
         )
     )
     validate_generation_config(
@@ -1248,130 +1333,72 @@ def build_method(
         topk=generation_topk,
     )
 
+    sft_cfg = SFTConfig(
+        compute_item_metrics=False,
+        evaluate_generation=bool(training.get("evaluate_generation", True)),
+        generation_topk=generation_topk,
+        generation_num_beams=generation_num_beams,
+        generation_num_return_sequences=generation_num_return_sequences,
+        generation_constrain_valid_sequences=bool(training.get("generation_constrain_valid_sequences", True)),
+        generation_exclude_seen_items=bool(training.get("generation_exclude_seen_items", False)),
+    )
     if method_name == "sft":
-        sft_cfg = SFTConfig(
-            compute_item_metrics=False,
-            evaluate_generation=bool(training.get("evaluate_generation", True)),
-            generation_topk=generation_topk,
-            generation_num_beams=generation_num_beams,
-            generation_num_return_sequences=generation_num_return_sequences,
-            generation_constrain_valid_sequences=bool(
-                training.get("generation_constrain_valid_sequences", True)
-            ),
-            generation_exclude_seen_items=bool(
-                training.get("generation_exclude_seen_items", False)
-            ),
-        )
         return SFTMethod(sft_cfg)
-
     if method_name != "gflow":
         raise ValueError(f"Unknown method.name={method_name!r}. Expected 'sft' or 'gflow'.")
 
-    reward_model_name = str(method_cfg.pop("reward_model", "rating")).lower()
-    candidate_sampler_name = str(method_cfg.get("candidate_sampler", "random")).lower()
-    reward_cfg = dict(method_cfg.pop("reward", {}))
-    svd_cfg = dict(method_cfg.pop("svd", {}))
-    sasrec_cfg = dict(method_cfg.pop("sasrec", {}))
-    sampler_cfg = dict(method_cfg)
-    for sampler_only_key in (
-        "num_negatives",
-        "candidate_scorer",
-        "curriculum_steps",
-        "temperature",
-        "exclude_history",
-        "easy_negative_steps",
-        "exclude_history_in_sampling",
-        "sasrec_oversample_factor",
-        "keep_scorer_eval",
-        "sampling_temperature",
-        "candidate_pool_size",
-        "score_chunk_size",
-        "pool_strategy",
+    legacy = {"reward_model", "reward", "svd"}.intersection(method_cfg)
+    if legacy:
+        raise ValueError(
+            "GFlow uses reward_cache_path. Move live reward settings to the cache builder: "
+            + ", ".join(sorted(legacy))
+        )
+    if not method_cfg.get("reward_cache_path"):
+        raise ValueError("GFlow requires method.reward_cache_path.")
+    method_cfg["reward_cache_path"] = str(
+        resolve_experiment_path(method_cfg["reward_cache_path"], config_path=config_path)
+    )
+    sasrec_cfg = method_cfg.pop("sasrec", {})
+    sampler_name = str(method_cfg.get("candidate_sampler", "random")).lower()
+    if sampler_name in {"curriculum", "sasrec_score", "model_score", "item_model"}:
+        sampler_name = "sasrec"
+    if str(method_cfg.pop("candidate_scorer", "sasrec")).lower() != "sasrec":
+        raise ValueError("Only SASRec is supported as a GFlow candidate scorer.")
+    method_cfg["candidate_sampler"] = sampler_name
+    for alias, canonical in (
+        ("num_negatives", "num_negative_samples"),
+        ("curriculum_steps", "easy_negative_steps"),
+        ("temperature", "candidate_sampling_temperature"),
+        ("sampling_temperature", "candidate_sampling_temperature"),
+        ("exclude_history_in_sampling", "exclude_history"),
     ):
-        method_cfg.pop(sampler_only_key, None)
-
-    defaults = {
-        "evaluate_generation": bool(training.get("evaluate_generation", True)),
-        "generation_topk": generation_topk,
-        "generation_num_beams": generation_num_beams,
-        "generation_num_return_sequences": generation_num_return_sequences,
-        "generation_constrain_valid_sequences": bool(
-            training.get("generation_constrain_valid_sequences", True)
-        ),
-        "generation_exclude_seen_items": bool(
-            training.get("generation_exclude_seen_items", False)
-        ),
-        "logz_vocab_size": int(model.config_dict()["semantic_vocab_size"]),
-    }
-    defaults.update(method_cfg)
-    gflow_cfg = GFlowConfig.from_dict(defaults)
-    needs_sasrec_reward = reward_config_requires_model(reward_model_name, reward_cfg, "sasrec")
-    needs_svd_reward = reward_config_requires_model(reward_model_name, reward_cfg, "svd")
-
-    candidate_scorer_name = str(sampler_cfg.get("candidate_scorer", "sasrec")).lower()
-    needs_sasrec_sampler = (
-        candidate_sampler_name in {"sasrec", "sasrec_score", "model_score", "item_model"}
-        or (
-            candidate_sampler_name in {"curriculum", "top_n"}
-            and candidate_scorer_name == "sasrec"
-        )
-    )
-    needs_svd_sampler = (
-        candidate_sampler_name == "svd"
-        or (
-            candidate_sampler_name in {"curriculum", "top_n"}
-            and candidate_scorer_name == "svd"
-        )
-    )
-
-    sasrec_model = (
+        if alias in method_cfg:
+            method_cfg.setdefault(canonical, method_cfg.pop(alias))
+    exclude_history = bool(method_cfg.pop("exclude_history", sampler_name != "random"))
+    include_positive = bool(method_cfg.pop("include_positive", True))
+    cfg = GFlowConfig.from_dict(method_cfg)
+    scorer = (
         build_sasrec_teacher_model(data, sasrec_cfg, config_path=config_path)
-        if needs_sasrec_reward or needs_sasrec_sampler
-        else None
+        if cfg.candidate_sampler == "sasrec" else None
     )
-    svd_model = (
-        build_svd_scoring_model(
-            data=data,
-            train_loader=train_loader,
-            seed=int(config.get("seed", 42)),
-            svd_cfg=svd_cfg,
-        )
-        if needs_svd_reward or needs_svd_sampler
-        else None
+    tokens = model.item_semantic_ids.detach().cpu()
+    catalog = torch.as_tensor([data.semantic_ids[key] for key in sorted(data.semantic_ids)])
+    if not torch.equal(tokens, catalog):
+        raise ValueError("GPT-2 checkpoint and data use different semantic-ID catalogs.")
+    sampler = SemanticIDCandidateSampler(
+        CandidateSamplerConfig(
+            mode="curriculum" if scorer is not None else cfg.candidate_sampler,
+            num_negatives=cfg.num_negative_samples,
+            include_positive=include_positive,
+            exclude_history=exclude_history,
+            curriculum_steps=cfg.easy_negative_steps,
+            temperature=cfg.candidate_sampling_temperature,
+        ),
+        item_semantic_ids=tokens,
+        item_id_to_semantic_row=item_id_to_semantic_row(data),
+        scorer=scorer,
     )
-    reward_model = build_reward_model(
-        reward_model_name,
-        data=data,
-        train_loader=train_loader,
-        config_path=config_path,
-        seed=int(config.get("seed", 42)),
-        reward_cfg=reward_cfg,
-        svd_cfg=svd_cfg,
-        svd_model=svd_model,
-        sasrec_model=sasrec_model,
-        reward_epsilon=float(gflow_cfg.reward_epsilon),
-    )
-    if (
-        isinstance(reward_model, MixedRewardModel)
-        and reward_model.uses_candidate_set_normalization
-        and not gflow_cfg.reward_cache_path
-    ):
-        LOGGER.warning(
-            "Live mixed reward uses candidate-set normalization (%s). "
-            "For TB this is not a fixed terminal reward; prefer precomputed reward_cache_path "
-            "or component normalizers=none.",
-            reward_model.normalizers,
-        )
-    candidate_sampler = build_candidate_sampler(
-        candidate_sampler_name,
-        model=model,
-        data=data,
-        svd_model=svd_model,
-        sasrec_model=sasrec_model,
-        method_cfg=sampler_cfg,
-    )
-    return GFlowMethod(gflow_cfg, reward_model=reward_model, candidate_sampler=candidate_sampler)
-
+    return GPT2GFlowMethod(cfg, candidate_sampler=sampler, sft_method=SFTMethod(sft_cfg))
 
 
 def validate_generation_config(
@@ -1418,45 +1445,22 @@ def override_generation_for_test(
     if not updates:
         return None
 
-    current_cfg = getattr(method, "cfg", None)
-    resolved_num_beams = int(
-        updates.get(
-            "generation_num_beams",
-            getattr(current_cfg, "generation_num_beams"),
-        )
-    )
-    resolved_num_return_sequences = int(
-        updates.get(
-            "generation_num_return_sequences",
-            getattr(current_cfg, "generation_num_return_sequences"),
-        )
-    )
-    resolved_topk = tuple(
-        int(k)
-        for k in updates.get(
-            "generation_topk",
-            getattr(current_cfg, "generation_topk"),
-        )
-    )
-    validate_generation_config(
-        num_beams=resolved_num_beams,
-        num_return_sequences=resolved_num_return_sequences,
-        topk=resolved_topk,
-    )
-
-    if isinstance(method, SFTMethod):
-        old_cfg = method.cfg
-        method.cfg = replace(method.cfg, **updates)
-        return old_cfg, None
-
+    if isinstance(method, GenerationMetricAdapter):
+        method = method.base_method
     if isinstance(method, GFlowMethod):
-        old_cfg = method.cfg
-        old_sft_cfg = method.sft_method.cfg
-        method.cfg = replace(method.cfg, **updates)
-        method.sft_method.cfg = replace(method.sft_method.cfg, **updates)
-        return old_cfg, old_sft_cfg
+        method = method.sft_method
+    if not isinstance(method, SFTMethod):
+        return None
 
-    return None
+    old_cfg = method.cfg
+    cfg = replace(old_cfg, **updates)
+    validate_generation_config(
+        num_beams=cfg.generation_num_beams,
+        num_return_sequences=cfg.generation_num_return_sequences,
+        topk=cfg.generation_topk,
+    )
+    method.cfg = cfg
+    return old_cfg, None
 
 
 def restore_generation_config(
@@ -1465,505 +1469,12 @@ def restore_generation_config(
 ) -> None:
     if old_generation_cfg is None:
         return
-
-    old_cfg, old_sft_cfg = old_generation_cfg
+    if isinstance(method, GenerationMetricAdapter):
+        method = method.base_method
+    if isinstance(method, GFlowMethod):
+        method = method.sft_method
     if isinstance(method, SFTMethod):
-        method.cfg = old_cfg
-    elif isinstance(method, GFlowMethod):
-        method.cfg = old_cfg
-        if old_sft_cfg is not None:
-            method.sft_method.cfg = old_sft_cfg
-
-
-def build_svd_scoring_model(
-    *,
-    data: AmazonReviewDataModule | YambdaDataModule,
-    train_loader,
-    seed: int,
-    svd_cfg: Mapping[str, Any],
-):
-    from flowrec.models.svd import SVDConfig, SVDModel
-
-    fit_cfg = dict(svd_cfg.get("fit", {}))
-    model_cfg = {key: value for key, value in svd_cfg.items() if key != "fit"}
-    svd_model = SVDModel(
-        SVDConfig(
-            num_users=int(data.num_users),
-            num_items=int(data.item_vocab_size),
-            n_components=int(model_cfg.get("n_components", 256)),
-            pad_item_id=int(model_cfg.get("pad_item_id", 0)),
-            input_transform=model_cfg.get("input_transform", "binary"),
-            user_representation=model_cfg.get("user_representation", "history_foldin"),
-            foldin_reg=float(model_cfg.get("foldin_reg", 1e-2)),
-            exclude_history_in_generate=bool(model_cfg.get("exclude_history_in_generate", False)),
-            score_chunk_size=(
-                int(model_cfg["score_chunk_size"])
-                if model_cfg.get("score_chunk_size") is not None
-                else None
-            ),
-            random_state=int(model_cfg.get("random_state", seed)),
-        )
-    )
-    LOGGER.info("Fitting SVD scoring model from the training dataloader.")
-    svd_model.fit_from_dataloader(
-        train_loader,
-        count_targets=bool(fit_cfg.get("count_targets", True)),
-        count_history=bool(fit_cfg.get("count_history", True)),
-        use_ratings=bool(fit_cfg.get("use_ratings", False)),
-    )
-    return svd_model
-
-
-class MixedRewardModel(torch.nn.Module):
-    def __init__(
-        self,
-        components: list[torch.nn.Module],
-        *,
-        weights: list[float] | None = None,
-        normalizers: list[str] | None = None,
-        reward_epsilon: float = 1e-6,
-    ) -> None:
-        super().__init__()
-        if not components:
-            raise ValueError("MixedRewardModel requires at least one component.")
-        self.components = torch.nn.ModuleList(components)
-        self.weights = [float(w) for w in (weights or [1.0] * len(components))]
-        self.normalizers = [str(n) for n in (normalizers or ["batch_max"] * len(components))]
-        self.reward_epsilon = float(reward_epsilon)
-        if len(self.weights) != len(self.components) or len(self.normalizers) != len(self.components):
-            raise ValueError("weights and normalizers must match the number of reward components.")
-
-    @property
-    def uses_candidate_set_normalization(self) -> bool:
-        return any(str(mode).lower() not in {"none", "identity"} for mode in self.normalizers)
-
-    def forward(self, batch, trajectories) -> torch.Tensor:
-        mixed: torch.Tensor | None = None
-        for model, weight, normalizer in zip(self.components, self.weights, self.normalizers):
-            rewards = model(batch, trajectories).float()
-            if rewards.ndim != 2:
-                raise ValueError(f"Reward components must return [B, N], got {tuple(rewards.shape)}.")
-            term = self._normalize(rewards, normalizer) * weight
-            mixed = term if mixed is None else mixed + term
-        if mixed is None:
-            raise RuntimeError("MixedRewardModel has no reward components.")
-        return mixed.clamp_min(self.reward_epsilon)
-
-    def _normalize(self, rewards: torch.Tensor, mode: str) -> torch.Tensor:
-        mode = mode.lower()
-        eps = self.reward_epsilon
-        rewards = rewards.clamp_min(eps)
-        if mode in {"none", "identity"}:
-            return rewards
-        if mode in {"batch_max", "max"}:
-            denom = rewards.detach().amax().clamp_min(eps)
-            return (rewards / denom).clamp_min(eps)
-        if mode in {"batch_mean", "mean"}:
-            denom = rewards.detach().mean().clamp_min(eps)
-            return (rewards / denom).clamp_min(eps)
-        if mode in {"batch_minmax", "minmax"}:
-            min_reward = rewards.detach().amin()
-            denom = (rewards.detach().amax() - min_reward).clamp_min(eps)
-            scaled = (rewards - min_reward) / denom
-            if torch.isclose(denom, rewards.new_tensor(eps)):
-                scaled = torch.ones_like(rewards)
-            return scaled.clamp_min(eps)
-        if mode in {"row_max", "per_row_max"}:
-            denom = rewards.detach().amax(dim=1, keepdim=True).clamp_min(eps)
-            return (rewards / denom).clamp_min(eps)
-        if mode in {"row_mean", "per_row_mean"}:
-            denom = rewards.detach().mean(dim=1, keepdim=True).clamp_min(eps)
-            return (rewards / denom).clamp_min(eps)
-        if mode in {"row_minmax", "per_row_minmax"}:
-            min_reward = rewards.detach().amin(dim=1, keepdim=True)
-            denom = (rewards.detach().amax(dim=1, keepdim=True) - min_reward).clamp_min(eps)
-            scaled = (rewards - min_reward) / denom
-            scaled = torch.where(denom <= eps, torch.ones_like(scaled), scaled)
-            return scaled.clamp_min(eps)
-        raise ValueError(
-            f"Unknown reward normalizer {mode!r}. "
-            "Expected none, batch_max, batch_mean, batch_minmax, row_max, row_mean, or row_minmax."
-        )
-
-
-def reward_config_requires_model(name: str, reward_cfg: Mapping[str, Any], model_name: str) -> bool:
-    normalized_name = str(name).lower()
-    if normalized_name == model_name:
-        return True
-    if normalized_name not in {"mix", "mixed", "mixture", "sum", "multiply", "multiplicative", "product"}:
-        return False
-    return any(
-        reward_config_requires_model(
-            component_reward_name(component),
-            component_reward_config(component),
-            model_name,
-        )
-        for component in reward_components(reward_cfg)
-    )
-
-
-def reward_components(reward_cfg: Mapping[str, Any]) -> list[Mapping[str, Any]]:
-    raw_components = reward_cfg.get("components", reward_cfg.get("rewards"))
-    if raw_components is None:
-        raise ValueError("Mixed rewards require reward.components (or reward.rewards).")
-    components: list[Mapping[str, Any]] = []
-    for component in raw_components:
-        if isinstance(component, str):
-            components.append({"name": component})
-        elif isinstance(component, Mapping):
-            components.append(dict(component))
-        else:
-            raise TypeError(f"Reward component must be a string or object, got {type(component)!r}.")
-    return components
-
-
-def component_reward_name(component: Mapping[str, Any]) -> str:
-    name = component.get("name", component.get("reward_model", component.get("model")))
-    if name is None:
-        raise ValueError(f"Reward component is missing name/reward_model: {component!r}")
-    return str(name).lower()
-
-
-def component_reward_config(component: Mapping[str, Any]) -> dict[str, Any]:
-    config = dict(component.get("reward", {}))
-    reserved = {"name", "reward_model", "model", "weight", "normalize", "normalization", "reward"}
-    for key, value in component.items():
-        if key not in reserved:
-            config.setdefault(key, value)
-    return config
-
-
-def build_reward_model(
-    name: str,
-    *,
-    data: AmazonReviewDataModule | YambdaDataModule,
-    train_loader,
-    config_path: Path,
-    seed: int,
-    reward_cfg: Mapping[str, Any],
-    svd_cfg: Mapping[str, Any],
-    svd_model,
-    sasrec_model: SASRec | None,
-    reward_epsilon: float,
-    allow_default_rating: bool = True,
-):
-    name = str(name).lower()
-    if name in {"rating", "ratings"}:
-        if allow_default_rating:
-            return None
-        from flowrec.rewards.rating import RatingRewardConfig, RatingRewardModel
-
-        reward_data = {"reward_epsilon": reward_epsilon, **dict(reward_cfg)}
-        return RatingRewardModel(RatingRewardConfig(**reward_data))
-
-    if name in {"mix", "mixed", "mixture", "sum"}:
-        components = reward_components(reward_cfg)
-        default_normalizer = str(reward_cfg.get("normalize", reward_cfg.get("normalization", "batch_max")))
-        models: list[torch.nn.Module] = []
-        weights: list[float] = []
-        normalizers: list[str] = []
-        for component in components:
-            models.append(
-                build_reward_model(
-                    component_reward_name(component),
-                    data=data,
-                    train_loader=train_loader,
-                    config_path=config_path,
-                    seed=seed,
-                    reward_cfg=component_reward_config(component),
-                    svd_cfg=svd_cfg,
-                    svd_model=svd_model,
-                    sasrec_model=sasrec_model,
-                    reward_epsilon=reward_epsilon,
-                    allow_default_rating=False,
-                )
-            )
-            weights.append(float(component.get("weight", 1.0)))
-            normalizers.append(str(component.get("normalize", component.get("normalization", default_normalizer))))
-        return MixedRewardModel(
-            models,
-            weights=weights,
-            normalizers=normalizers,
-            reward_epsilon=reward_epsilon,
-        )
-
-    if name in {"multiply", "multiplicative", "product"}:
-        components = reward_components(reward_cfg)
-        models = []
-        weights = []
-        for component in components:
-            models.append(
-                build_reward_model(
-                    component_reward_name(component),
-                    data=data,
-                    train_loader=train_loader,
-                    config_path=config_path,
-                    seed=seed,
-                    reward_cfg=component_reward_config(component),
-                    svd_cfg=svd_cfg,
-                    svd_model=svd_model,
-                    sasrec_model=sasrec_model,
-                    reward_epsilon=reward_epsilon,
-                    allow_default_rating=False,
-                )
-            )
-            weights.append(float(component.get("weight", 1.0)))
-        return MultiplicativeRewardModel(
-            models,
-            weights=weights,
-            reward_epsilon=reward_epsilon,
-        )
-
-    mapping = item_id_by_semantic_row(data)
-    reward_data = {"reward_epsilon": reward_epsilon, **dict(reward_cfg)}
-
-    if name in {"similarity", "semantic_similarity"}:
-        from flowrec.rewards.similarity import SimilarityRewardConfig, SimilarityRewardModel
-
-        return SimilarityRewardModel(SimilarityRewardConfig(**reward_data))
-
-    if name == "svd":
-        from flowrec.rewards.svd import SVDRewardConfig, SVDRewardModel
-
-        if svd_model is None:
-            svd_model = build_svd_scoring_model(
-                data=data,
-                train_loader=train_loader,
-                seed=seed,
-                svd_cfg=svd_cfg,
-            )
-        return SVDRewardModel(
-            svd_model,
-            SVDRewardConfig(**reward_data),
-            item_id_by_semantic_row=mapping,
-        )
-
-    if name == "sasrec":
-        if sasrec_model is None:
-            raise ValueError("SASRec reward requires a loaded SASRec teacher model.")
-        return SASRecRewardModel(
-            sasrec_model,
-            SASRecRewardConfig(**reward_data),
-            item_id_by_semantic_row=mapping,
-        )
-
-    if name in {"amazon_log", "amazonlog"}:
-        from flowrec.rewards.amazon_log import (
-            AmazonLogRewardConfig,
-            AmazonLogRewardModel,
-            compute_item_mean_ratings,
-        )
-
-        log_cfg = AmazonLogRewardConfig(**reward_data)
-        item_mean_rating = None
-        global_mean_rating = None
-        if log_cfg.reward_mode == "item_centered":
-            interactions = getattr(data, "interactions", None)
-            if interactions is None or len(interactions) == 0:
-                raise ValueError(
-                    "amazon_log reward with reward_mode='item_centered' needs "
-                    "data.interactions to compute item mean ratings. "
-                    "Call data.setup() first."
-                )
-            # Item means come from the full interaction log; shrinkage keeps
-            # single-rating (incl. held-out) contributions small.
-            item_mean_rating, global_mean_rating = compute_item_mean_ratings(
-                interactions["item_id"].to_numpy(),
-                interactions["rating"].to_numpy(dtype="float32"),
-                num_items=int(data.item_vocab_size),
-                shrinkage=log_cfg.item_mean_shrinkage,
-            )
-        return AmazonLogRewardModel(
-            log_cfg,
-            item_id_by_semantic_row=mapping,
-            item_mean_rating=item_mean_rating,
-            global_mean_rating=global_mean_rating,
-        )
-
-    raise ValueError(
-        f"Unknown method.reward_model={name!r}. "
-        "Expected rating, similarity, svd, sasrec, amazon_log, mix, or multiply."
-    )
-
-
-def build_candidate_sampler(
-    name: str,
-    *,
-    model: GPT2RecModel,
-    data: AmazonReviewDataModule | YambdaDataModule,
-    svd_model,
-    sasrec_model: SASRec | None,
-    method_cfg: Mapping[str, Any],
-):
-    """Build the unified post-refactor semantic-ID candidate sampler."""
-
-    name = str(name).lower()
-    item_id_to_row = item_id_to_semantic_row(data)
-    scorer = None
-
-    if name == "generated":
-        raise ValueError(
-            "method.candidate_sampler='generated' is no longer supported. "
-            "Use random, curriculum, top_n, sasrec, or svd."
-        )
-
-    if name == "random":
-        mode = "random"
-        default_exclude_history = False
-
-    elif name in {"sasrec", "sasrec_score", "model_score", "item_model"}:
-        if sasrec_model is None:
-            raise ValueError(
-                "method.sasrec.checkpoint_path is required for SASRec candidate sampling."
-            )
-        mode = "curriculum"
-        scorer = sasrec_model
-        item_id_to_row = restrict_item_id_mapping_to_scorer_vocab(
-            item_id_to_row,
-            sasrec_model,
-        )
-        default_exclude_history = True
-
-    elif name == "svd":
-        if svd_model is None:
-            raise ValueError("SVD candidate sampling requires method.svd config.")
-        mode = "curriculum"
-        scorer = svd_model
-        default_exclude_history = True
-
-    elif name in {"curriculum", "top_n"}:
-        mode = name
-        scorer_name = str(method_cfg.get("candidate_scorer", "sasrec")).lower()
-
-        if scorer_name == "sasrec":
-            if sasrec_model is None:
-                raise ValueError(
-                    f"candidate_sampler={name!r} with candidate_scorer='sasrec' "
-                    "requires method.sasrec.checkpoint_path."
-                )
-            scorer = sasrec_model
-            item_id_to_row = restrict_item_id_mapping_to_scorer_vocab(
-                item_id_to_row,
-                sasrec_model,
-            )
-        elif scorer_name == "svd":
-            if svd_model is None:
-                raise ValueError(
-                    f"candidate_sampler={name!r} with candidate_scorer='svd' "
-                    "requires method.svd config."
-                )
-            scorer = svd_model
-        else:
-            raise ValueError(
-                f"Unknown method.candidate_scorer={scorer_name!r}. "
-                "Expected 'sasrec' or 'svd'."
-            )
-        default_exclude_history = True
-
-    else:
-        raise ValueError(
-            f"Unknown method.candidate_sampler={name!r}. "
-            "Expected random, curriculum, top_n, sasrec, sasrec_score, "
-            "model_score, item_model, or svd."
-        )
-
-    num_negatives = int(
-        method_cfg.get("num_negatives", method_cfg.get("num_negative_samples", 1))
-    )
-    curriculum_steps = int(
-        method_cfg.get("curriculum_steps", method_cfg.get("easy_negative_steps", 0))
-    )
-    temperature = float(
-        method_cfg.get("temperature", method_cfg.get("sampling_temperature", 1.0))
-    )
-    exclude_history = bool(
-        method_cfg.get(
-            "exclude_history",
-            method_cfg.get(
-                "exclude_history_in_sampling",
-                default_exclude_history,
-            ),
-        )
-    )
-
-    return SemanticIDCandidateSampler(
-        CandidateSamplerConfig(
-            mode=mode,
-            num_negatives=num_negatives,
-            include_positive=bool(method_cfg.get("include_positive", True)),
-            exclude_history=exclude_history,
-            curriculum_steps=curriculum_steps,
-            temperature=temperature,
-        ),
-        item_semantic_ids=model.item_semantic_ids.detach().cpu(),
-        item_id_to_semantic_row=item_id_to_row,
-        scorer=scorer,
-    )
-
-
-def build_sasrec_teacher_model(
-    data: AmazonReviewDataModule | YambdaDataModule,
-    sasrec_cfg: Mapping[str, Any],
-    *,
-    config_path: Path,
-) -> SASRec:
-    checkpoint = sasrec_cfg.get("checkpoint_path")
-    if checkpoint is None:
-        raise ValueError("method.sasrec.checkpoint_path is required for SASRec reward/sampling.")
-    model_data = dict(sasrec_cfg.get("model", {}))
-    model = SASRec(
-        SASRecConfig(
-            item_vocab_size=int(model_data.get("item_vocab_size", data.item_vocab_size)),
-            max_history_len=int(model_data.get("max_history_len", getattr(data.cfg, "max_history_len", 20))),
-            d_model=int(model_data.get("d_model", model_data.get("embedding_dim", 64))),
-            nhead=int(model_data.get("nhead", model_data.get("num_heads", 2))),
-            num_layers=int(model_data.get("num_layers", 2)),
-            dropout=float(model_data.get("dropout", 0.3)),
-            pos_drop=float(model_data.get("pos_drop", model_data.get("dropout", 0.3))),
-        )
-    )
-    model.pad_item_id = int(model_data.get("pad_item_id", 0))
-    load_model_state_dict(model, resolve_experiment_path(checkpoint, config_path=config_path))
-    return model
-
-
-def restrict_item_id_mapping_to_scorer_vocab(mapping: torch.Tensor, scorer_model) -> torch.Tensor:
-    item_vocab_size = getattr(scorer_model, "item_vocab_size", None)
-    if item_vocab_size is None:
-        cfg = getattr(scorer_model, "cfg", None)
-        item_vocab_size = getattr(cfg, "item_vocab_size", None)
-    if item_vocab_size is None:
-        return mapping
-    limit = int(item_vocab_size)
-    if limit >= mapping.numel():
-        return mapping
-    restricted = mapping.clone()
-    restricted[max(limit, 0):] = -1
-    return restricted
-
-
-def item_id_by_semantic_row(data: AmazonReviewDataModule | YambdaDataModule) -> torch.Tensor | None:
-    semantic_ids = getattr(data, "semantic_ids", None)
-    item2id = getattr(data, "item2id", None)
-    if not semantic_ids or not item2id:
-        return None
-    return torch.tensor(
-        [int(item2id.get(raw_item_id, -1)) for raw_item_id in sorted(semantic_ids)],
-        dtype=torch.long,
-    )
-
-
-def item_id_to_semantic_row(data: AmazonReviewDataModule | YambdaDataModule) -> torch.Tensor:
-    semantic_ids = getattr(data, "semantic_ids", None)
-    item2id = getattr(data, "item2id", None)
-    if not semantic_ids or not item2id:
-        return torch.empty(0, dtype=torch.long)
-    out = torch.full((int(data.item_vocab_size),), -1, dtype=torch.long)
-    for row, raw_item_id in enumerate(sorted(semantic_ids)):
-        item_id = item2id.get(raw_item_id)
-        if item_id is not None and 0 <= int(item_id) < out.numel():
-            out[int(item_id)] = int(row)
-    return out
+        method.cfg = old_generation_cfg[0]
 
 
 def load_model_state_dict(model: torch.nn.Module, path: Path, *, strict: bool = True) -> None:
@@ -1986,27 +1497,14 @@ def resolve_experiment_path(value: str | Path, *, config_path: Path) -> Path:
 
 
 def resolved_method_config(method: FlowRecMethod, config: Mapping[str, Any]) -> dict[str, Any]:
+    if isinstance(method, GenerationMetricAdapter):
+        method = method.base_method
     out = method.cfg.to_dict()
-    requested = dict(config.get("method", {}))
-    for key in (
-        "reward_model",
-        "reward",
-        "svd",
-        "sasrec",
-        "candidate_sampler",
-        "candidate_scorer",
-        "num_negatives",
-        "num_negative_samples",
-        "curriculum_steps",
-        "easy_negative_steps",
-        "temperature",
-        "sampling_temperature",
-        "exclude_history",
-        "exclude_history_in_sampling",
-        "sasrec_oversample_factor",
-    ):
-        if key in requested:
-            out[key] = requested[key]
+    if isinstance(method, GFlowMethod):
+        out.update(name="gflow", sft=method.sft_method.cfg.to_dict(),
+                   sampler=asdict(method.candidate_sampler.cfg))
+        if "sasrec" in config["method"]:
+            out["sasrec"] = config["method"]["sasrec"]
     return out
 
 

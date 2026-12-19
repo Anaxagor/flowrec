@@ -37,11 +37,27 @@ each completed/resumed run, including earlier batch settings and OOM backoff.
 | Batch submission | [Fine-tuning batch guide](FINETUNE_BATCH.md) |
 | Start GFlow from a first SFT-only checkpoint | `gflow_finetune_tiger_from_sft.py`; [experiment 8](../exp8-from-sft/README.md) |
 
-Some earlier experiment-specific scripts remain for reproducing their original
-protocols. In particular, `rewards_ablation_amazon.py` documents that its
-training wiring targets an older GFlow API and is not runnable without porting.
-For example, run
-`python scripts/exp4-reward-ablations/gflow_finetune_gpt2_yambda.py --help`
-from the repository root to inspect its options. Reward caches and
-per-run snapshots are kept separately from the curated primary models; see the
-[checkpoint layout](../../checkpoints/README.md).
+## Standalone Amazon reward sweep
+
+`rewards_ablation_amazon.py` runs TIGER trajectory balance on Beauty 2014 and
+Beauty 2023. It uses the Amazon parquet files from the dataset YAML, the
+exp2 semantic IDs and the [initial TIGER and SASRec checkpoints](../../checkpoints/README.md).
+The `sim_embed` and `sim_hier` rewards also need the content embeddings and
+the matching RQ-VAE weights, respectively.
+
+Run this short CPU check from the repository root.
+
+```bash
+python scripts/exp4-reward-ablations/rewards_ablation_amazon.py \
+    --dataset beauty --rewards sasrec sasrec_x_rating --reward-degrees 1 \
+    --device cpu --num-workers 0 --max-epochs 1 --max-train-batches 1 \
+    --max-eval-batches 1 --batch-size 4 --eval-batch-size 8 --test-eval-batch-size 4 \
+    --logz-batch-size 8 --logz-max-batches 1
+```
+
+This computes full-catalog reward sums for eight training examples, trains
+only on those examples and saves `smoke_logz.pt` under the run directory.
+Omit `--logz-max-batches` to compute sums for the full training split and
+reuse them via `--logz-cache-dir`. The default grid covers 18 compositions
+and three reward powers. Remove the training and evaluation limits for a
+full experiment.

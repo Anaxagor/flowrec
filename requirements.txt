@@ -47,6 +47,10 @@ pytest==8.3.5
 #
 # Running the notebooks in examples/:
 # jupyter
+# Jinja2>=3.1,<4
+#
+# Host memory measurements with scripts/probe_finetune_memory.py:
+# psutil==7.0.0
 #
 # Exporting experiment metrics to Excel:
 # openpyxl

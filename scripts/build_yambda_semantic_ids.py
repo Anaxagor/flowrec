@@ -14,7 +14,7 @@ PROJECT_ROOT = Path(__file__).resolve().parents[1]
 if str(PROJECT_ROOT) not in sys.path:
     sys.path.insert(0, str(PROJECT_ROOT))
 
-from flowrec.data.yambda import load_yambda_events_by_user
+from flowrec.data.yambda import load_yambda_interactions_frame
 from flowrec.item_representation.semantic_id import (
     RQVAEConfig,
     RQVAEItemTokenizer,
@@ -184,7 +184,7 @@ def collect_interaction_items(
             "--no-filter-to-interactions is set."
         )
 
-    interactions = load_yambda_events_by_user(
+    interactions = load_yambda_interactions_frame(
         interactions_path=interactions_path,
         use_hf=bool(args.use_hf_interactions),
         dataset_type=args.dataset_type,

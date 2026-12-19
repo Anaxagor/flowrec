@@ -6,7 +6,8 @@
 # exp4 consumes the exp2 tokenizer outputs: <semantic_dir>/<dataset>/ holds
 # semantic_ids.json plus the matching RQ-VAE weights whose codebooks feed
 # the hierarchical similarity reward: rqvae/model.pt for beauty/instruments,
-# model.pt for beauty_2023.
+# for_tiger/{semantic_ids.json,model.pt} for beauty_2023. The standalone
+# Amazon sweep also accepts a flat directory with the matching TIGER files.
 semantic_dir: datasets/semantic_ids/exp2-tuned-params
 embedding_dir: datasets/embeddings
 retrain_semantic_ids: false

@@ -8,33 +8,14 @@ from flowrec.ft_methods.calibration import (
     loss_components,
     variant_loss_pairs,
 )
+from flowrec.ft_methods.gflow import GFlowConfig, GFlowMethod
+from flowrec.ft_methods.mini_one_rec import MiniOneRecConfig, MiniOneRecMethod
+from flowrec.ft_methods.preference import DPOConfig, DPOMethod
+from flowrec.ft_methods.sft import SFTConfig, SFTMethod
 
-
-# Import built-in methods so they register themselves.
-try:
-    from flowrec.ft_methods.sft import SFTConfig, SFTMethod
-except Exception:  # pragma: no cover - optional dependency friendliness
-    SFTConfig = None  # type: ignore[assignment]
-    SFTMethod = None  # type: ignore[assignment]
-
-try:
-    from flowrec.ft_methods.gflow import GFlowConfig, GFlowMethod
-except Exception:  # pragma: no cover - optional dependency friendliness
-    GFlowConfig = None  # type: ignore[assignment]
-    GFlowMethod = None  # type: ignore[assignment]
-
-try:
-    from flowrec.ft_methods.preference.config import DPOConfig
-    from flowrec.ft_methods.preference.method import DPOMethod
-except Exception:  # pragma: no cover - optional dependency friendliness
-    DPOConfig = None  # type: ignore[assignment]
-    DPOMethod = None  # type: ignore[assignment]
-    
-try:
-    from flowrec.ft_methods.grpo import GRPOConfig, GRPOMethod
-except Exception:  # pragma: no cover - optional dependency friendliness
-    GRPOConfig = None  # type: ignore[assignment]
-    GRPOMethod = None  # type: ignore[assignment]
+# Keep the original public names for the GRPO implementation.
+GRPOConfig = MiniOneRecConfig
+GRPOMethod = MiniOneRecMethod
 
 __all__ = [
     "LOSS_COMPONENTS_KEY",
@@ -51,8 +32,8 @@ __all__ = [
     "GRPOConfig",
     "GRPOMethod",
     "MethodOutput",
-    "METHOD_REGISTRY",
-    "MethodRegistry",
+    "MiniOneRecConfig",
+    "MiniOneRecMethod",
     "SFTConfig",
     "SFTMethod",
 ]

@@ -483,6 +483,19 @@ class Trainer:
                     batch,
                     step=self.state.global_step,
                 )
+                # A skipped batch has no loss graph, so it must bypass validation.
+                if isinstance(method_out, MethodOutput) and bool(method_out.extra.get("skip_batch")):
+                    self._log(
+                        {
+                            "type": "all_negative_batch_skipped",
+                            "epoch": epoch,
+                            "batch_idx": batch_idx,
+                            "global_step": self.state.global_step,
+                            "reason": method_out.extra.get("skip_reason", "all_negative"),
+                        }
+                    )
+                    waiting_since = time.perf_counter()
+                    continue
                 self._validate_method_output(method_out)
                 raw_loss = method_out.loss
                 loss = raw_loss / accum_steps

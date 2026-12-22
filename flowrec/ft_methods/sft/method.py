@@ -1,6 +1,6 @@
 from __future__ import annotations
 
-from typing import Any
+from typing import Any, Callable
 
 import torch
 import torch.nn.functional as F
@@ -36,6 +36,7 @@ class SFTMethod(FlowRecMethod):
         self,
         cfg: SFTConfig | None = None,
         batch_builder: SFTBatchBuilder | None = None,
+        generation_observer: Callable[[Batch, torch.Tensor], None] | None = None,
     ) -> None:
         super().__init__()
         self.cfg = cfg or SFTConfig()
@@ -44,6 +45,7 @@ class SFTMethod(FlowRecMethod):
             self.cfg.scalable_cross_entropy,
             pad_item_id=self.cfg.pad_item_id,
         )
+        self.generation_observer = generation_observer
 
     def compute_loss(
         self,
@@ -373,6 +375,8 @@ class SFTMethod(FlowRecMethod):
         extra["generated_token_ids"] = generated.detach()
         extra["generation_topk"] = tuple(int(k) for k in self.cfg.generation_topk)
         extra["generation_metric_prefix"] = self.cfg.metric_prefix
+        if self.generation_observer is not None:
+            self.generation_observer(batch, generated.detach())
 
         metrics = generation_recall_metrics(
             generated_token_ids=generated,

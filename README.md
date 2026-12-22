@@ -8,6 +8,8 @@ FlowRec is a research library for sequential recommendation. It provides
 generative models that predict semantic item IDs, item-based recommendation
 baselines, training objectives, reward functions, and a shared training loop.
 
+See [multi-objective training on Beauty 2014](docs/mogfn.md) for conditional and fixed-weight experiments.
+
 ## What is included
 
 - **Models:** TIGER and GPT-2 recommenders over semantic IDs, SASRec, SVD and

@@ -356,6 +356,18 @@ class TigerModel(FlowRecModel):
             attention_mask = torch.cat([attention_mask, user_mask], dim=1)
         return input_ids, attention_mask.long()
 
+    def _encoder_kwargs(self, batch: Batch, bsz: int) -> dict[str, torch.Tensor]:
+        """Use the same optional soft prefix for training, scoring and generation."""
+        ids, mask = self._encoder_inputs(batch, bsz)
+        prefix = batch.get("_tiger_encoder_prefix")
+        if prefix is None:
+            return dict(input_ids=ids, attention_mask=mask)
+        embeddings = self.model.get_input_embeddings()(ids)
+        return dict(
+            inputs_embeds=torch.cat((prefix.to(embeddings.dtype), embeddings), dim=1),
+            attention_mask=torch.cat((mask.new_ones((bsz, 1)), mask), dim=1),
+        )
+
     def _history_encoder_outputs(
         self,
         batch: Batch,
@@ -370,13 +382,9 @@ class TigerModel(FlowRecModel):
             return cached_hidden, cached_attention_mask.long()
 
         bsz = int(batch["user_ids"].size(0))
-        input_ids, attention_mask = self._encoder_inputs(batch, bsz)
-        encoder_outputs = self.model.encoder(
-            input_ids=input_ids,
-            attention_mask=attention_mask,
-            return_dict=True,
-        )
-        return encoder_outputs.last_hidden_state, attention_mask
+        inputs = self._encoder_kwargs(batch, bsz)
+        encoder_outputs = self.model.encoder(**inputs, return_dict=True)
+        return encoder_outputs.last_hidden_state, inputs["attention_mask"]
 
     def forward(self, batch: Batch) -> RecModelOutput:
         """Encode history and optional user token, then decode the target semantic ID."""
@@ -384,7 +392,7 @@ class TigerModel(FlowRecModel):
 
         # Flatten history: [B, history_len, sid_len] → [B, history_len * sid_len],
         # appending the hashed user token when the model carries one.
-        input_ids, attention_mask = self._encoder_inputs(batch, b)
+        inputs = self._encoder_kwargs(batch, b)
 
         if not self._batch_range_validated:
             self.validate_batch_token_range(batch)
@@ -410,16 +418,12 @@ class TigerModel(FlowRecModel):
             )
             decoder_input_ids = torch.cat([start, target[:, :-1]], dim=1)
 
-        outputs = self.model(
-            input_ids=input_ids,
-            attention_mask=attention_mask,
-            decoder_input_ids=decoder_input_ids,
-        )
+        outputs = self.model(**inputs, decoder_input_ids=decoder_input_ids)
         return RecModelOutput(
             logits=outputs.logits,
             extra={
                 "encoder_last_hidden_state": outputs.encoder_last_hidden_state,
-                "encoder_attention_mask": attention_mask,
+                "encoder_attention_mask": inputs["attention_mask"],
             },
         )
 
@@ -707,7 +711,8 @@ class TigerModel(FlowRecModel):
             num_beams = max(int(num_beams), 1)
 
         b = batch["user_ids"].size(0)
-        input_ids, attention_mask = self._encoder_inputs(batch, b)
+        inputs = self._encoder_kwargs(batch, b)
+        device = inputs["attention_mask"].device
 
         processors = LogitsProcessorList()
         if (constrain_valid_sequences or exclude_seen_items) and self.item_semantic_ids.numel() > 0:
@@ -723,7 +728,7 @@ class TigerModel(FlowRecModel):
                     )
 
                 if exclude_seen_items:
-                    visited_item_ids = self._history_semantic_row_ids(batch, device=input_ids.device)
+                    visited_item_ids = self._history_semantic_row_ids(batch, device=device)
                     if visited_item_ids is not None and visited_item_ids.numel() > 0:
                         max_idx = self.item_semantic_ids.size(0) - 1
                         out_of_range = (visited_item_ids >= 0) & (visited_item_ids > max_idx)
@@ -734,7 +739,7 @@ class TigerModel(FlowRecModel):
                                 self.item_semantic_ids.size(0),
                             )
                             visited_item_ids = visited_item_ids.masked_fill(out_of_range, -1)
-                        visited_item_ids = visited_item_ids.to(input_ids.device)
+                        visited_item_ids = visited_item_ids.to(device)
                         hypothesis_multiplier = num_beams if not do_sample else max(int(num_beams), int(num_return_sequences))
                         processors.append(
                             TIGERSeenItemsLogitsProcessor(
@@ -752,8 +757,7 @@ class TigerModel(FlowRecModel):
                 processors = LogitsProcessorList()
 
         outputs = self.model.generate(
-            input_ids=input_ids,
-            attention_mask=attention_mask,
+            **inputs,
             num_beams=num_beams,
             num_return_sequences=num_return_sequences,
             max_new_tokens=max_new_tokens,

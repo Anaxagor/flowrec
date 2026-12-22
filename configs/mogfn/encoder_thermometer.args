@@ -1,0 +1,3 @@
+--tau=8
+--injection=encoder_token
+--encoding=thermometer

@@ -1,0 +1,3 @@
+--tau=8
+--injection=decoder_additive
+--encoding=raw

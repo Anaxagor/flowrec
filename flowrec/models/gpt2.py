@@ -296,30 +296,28 @@ class GPT2RecModel(FlowRecModel):
         history_token_mask = batch["history_token_mask"]
         batch_size = history_token_ids.size(0)
 
-        history_ids = history_token_ids.long().view(batch_size, -1)
-        history_mask = history_token_mask.bool().view(batch_size, -1)
+        history_ids = history_token_ids.long().reshape(batch_size, -1)
+        history_mask = history_token_mask.bool().reshape(batch_size, -1)
 
-        lengths = history_mask.sum(dim=1).long()
-        if torch.any(lengths == 0):
-            raise ValueError(
-                "GPT2RecModel requires at least one history semantic token."
-            )
+        return self._compact_history_tokens(history_ids, history_mask)
 
+    def _compact_history_tokens(
+        self, tokens: torch.Tensor, mask: torch.Tensor, *, trim: int = 0,
+    ) -> tuple[torch.Tensor, torch.Tensor]:
+        """Left-pad valid tokens without a GPU nonzero/sync for every row."""
+        lengths = mask.sum(dim=1) - trim
+        if torch.any(lengths <= 0):
+            raise ValueError("GPT2RecModel requires a non-empty history for trajectory scoring.")
         width = int(lengths.max().item())
-        input_ids = torch.full(
-            (batch_size, width),
-            self.pad_token_id,
-            dtype=torch.long,
-            device=history_ids.device,
-        )
-        attention_mask = torch.zeros_like(input_ids)
-
-        for row in range(batch_size):
-            valid_history = history_ids[row][history_mask[row]]
-            input_ids[row, -valid_history.numel() :] = valid_history
-            attention_mask[row, -valid_history.numel() :] = 1
-
-        return input_ids, attention_mask
+        positions = torch.arange(tokens.size(1), device=tokens.device)[None, :].expand_as(tokens)
+        keep = mask & (mask.long().cumsum(dim=1) <= lengths[:, None])
+        # Unique position keys preserve token order even with holes in the mask.
+        order = torch.where(keep, positions, positions + tokens.size(1)).argsort(dim=1)
+        ranks = torch.arange(width, device=tokens.device)[None, :] - (width - lengths[:, None])
+        valid = ranks >= 0
+        indices = order.gather(1, ranks.clamp_min(0))
+        input_ids = tokens.gather(1, indices).masked_fill(~valid, self.pad_token_id)
+        return input_ids, valid.long()
 
     def _scoring_prefix(self, batch: Batch) -> tuple[torch.Tensor, torch.Tensor]:
         """Build a history-only context for explicit trajectory scoring.
@@ -346,41 +344,7 @@ class GPT2RecModel(FlowRecModel):
             tokens.ne(self.pad_token_id),
         ).bool()
 
-        trim = self._sem_id_len - 1
-        context_rows: list[torch.Tensor] = []
-        lengths: list[int] = []
-        for row in range(tokens.size(0)):
-            valid_tokens = tokens[row][token_mask[row]]
-            if trim:
-                if valid_tokens.numel() < trim:
-                    raise ValueError(
-                        "Dense semantic stream is too short to reconstruct the "
-                        "history context for trajectory scoring."
-                    )
-                valid_tokens = valid_tokens[:-trim]
-
-            if valid_tokens.numel() == 0:
-                raise ValueError(
-                    "GPT2RecModel requires a non-empty history for trajectory scoring."
-                )
-
-            context_rows.append(valid_tokens)
-            lengths.append(int(valid_tokens.numel()))
-
-        width = max(lengths)
-        input_ids = torch.full(
-            (tokens.size(0), width),
-            self.pad_token_id,
-            dtype=torch.long,
-            device=tokens.device,
-        )
-        attention_mask = torch.zeros_like(input_ids)
-
-        for row, history_tokens in enumerate(context_rows):
-            input_ids[row, -history_tokens.numel() :] = history_tokens
-            attention_mask[row, -history_tokens.numel() :] = 1
-
-        return input_ids, attention_mask
+        return self._compact_history_tokens(tokens, token_mask, trim=self._sem_id_len - 1)
 
     def validate_batch_token_range(self, batch: Batch) -> None:
         for key in ("history_token_ids", "target_token_ids", "input_token_ids", "label_token_ids"):

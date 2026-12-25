@@ -249,6 +249,7 @@ def main() -> None:
             "best_metric": trainer.state.best_metric,
             "best_epoch": trainer.state.best_epoch,
             "validation_metrics": fit_result.val_metrics,
+            "beam_normalization": "eligible_children",
             "test_metrics": test_metrics,
             "best_checkpoint": fit_result.best_checkpoint_path,
             "last_checkpoint": fit_result.last_checkpoint_path,
@@ -549,7 +550,7 @@ def build_method(
         generation_num_beams=generation_num_beams,
         generation_num_return_sequences=generation_num_return_sequences,
         generation_constrain_valid_sequences=bool(
-            training.get("generation_constrain_valid_sequences", False)
+            training.get("generation_constrain_valid_sequences", True)
         ),
         generation_exclude_seen_items=bool(
             training.get("generation_exclude_seen_items", False)
@@ -591,7 +592,7 @@ def build_method(
         "generation_num_beams": generation_num_beams,
         "generation_num_return_sequences": generation_num_return_sequences,
         "generation_constrain_valid_sequences": bool(
-            training.get("generation_constrain_valid_sequences", False)
+            training.get("generation_constrain_valid_sequences", True)
         ),
         "generation_exclude_seen_items": bool(
             training.get("generation_exclude_seen_items", False)

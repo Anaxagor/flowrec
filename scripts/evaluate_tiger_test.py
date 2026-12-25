@@ -77,7 +77,7 @@ def build_eval_method(config: dict[str, Any]) -> SFTMethod:
             generation_num_beams=num_beams,
             generation_num_return_sequences=num_return_sequences,
             generation_constrain_valid_sequences=bool(
-                training.get("generation_constrain_valid_sequences", False)
+                training.get("generation_constrain_valid_sequences", True)
             ),
             generation_exclude_seen_items=bool(training.get("generation_exclude_seen_items", False)),
         )
@@ -124,6 +124,7 @@ def main() -> None:
         "config_path": str(config_path),
         "checkpoint_path": str(checkpoint_path),
         "data_summary": data.summary(),
+        "beam_normalization": "eligible_children",
         "metrics": metrics,
     }
 

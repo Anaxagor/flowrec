@@ -106,18 +106,19 @@ def test_pool_rerank_and_rt_exports_bind_score_normalization(tmp_path):
     )
     old, new = tmp_path / "old", tmp_path / "normalized"
     evaluate_frozen(inputs, model, [batch], output_dir=old, **opts)
-    # Untagged receipts from the original pilot can still be resumed using its original beam.
+    # Untagged beam receipts cannot be reused under the corrected protocol.
     for path in old.rglob("*.json"):
         receipt = json.loads(path.read_text())
         receipt.pop("beam_normalization", None)
         receipt.pop("token_normalization", None)
         path.write_text(json.dumps(receipt))
-    assert len(evaluate_frozen(inputs, model, [batch], output_dir=old, **opts)) == 9
+    with pytest.raises(ValueError, match="Different evaluation"):
+        evaluate_frozen(inputs, model, [batch], output_dir=old, **opts)
     rows = evaluate_frozen(inputs, model, [batch], output_dir=new, normalized=True, **opts)
     assert rows == evaluate_frozen(inputs, model, [batch], output_dir=new, normalized=True, **opts)
     with pytest.raises(ValueError, match="Different evaluation"):
         evaluate_frozen(inputs, model, [batch], output_dir=old, normalized=True, **opts)
-    with pytest.raises(ValueError, match="Different evaluation"):
+    with pytest.raises(ValueError, match="eligible_children"):
         evaluate_frozen(inputs, model, [batch], output_dir=new, normalized=False, **opts)
     point = Evaluator(
         inputs, model, [batch], "frozen", "validation", "toy-sft", new, 42, normalized=True
@@ -155,3 +156,15 @@ def test_pool_rerank_and_rt_exports_bind_score_normalization(tmp_path):
         normalized=True,
     )
     assert all(r["beam_normalization"] == "eligible_children" for r in rt_rows)
+
+
+def test_beam_cannot_disable_constraints_or_normalization():
+    from flowrec.models.sid_beam import eligible_log_probs
+    inputs, model, batch = tiny_tiger()
+    with pytest.raises(ValueError, match="valid semantic-ID"):
+        model.generate(batch, num_beams=10, constrain_valid_sequences=False)
+    with pytest.raises(ValueError, match="eligible_children"):
+        decode(model, batch, SIDTrie(inputs.tokens, "cpu"), decoder="beam", normalized=False)
+    scores = torch.tensor([[-torch.inf, -torch.inf], [-100., -torch.inf], [3., 1.]])
+    probs = eligible_log_probs(scores).exp()
+    torch.testing.assert_close(probs.sum(-1), torch.tensor([0., 1., 1.]))

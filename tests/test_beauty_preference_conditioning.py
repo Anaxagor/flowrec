@@ -126,7 +126,10 @@ def test_conditioning_paths(tmp_path, injection, encoding):
     top, scores = model.decode(batch, trie, decoder="beam")
     selected = inputs.tokens[top-1]
     logits = model.candidate_token_logits(batch, candidate_token_ids=selected)
-    expected = logits.log_softmax(-1).gather(-1, selected.unsqueeze(-1)).squeeze(-1).sum(-1)
+    from scripts.beauty_conditional.train import EligibleTrie, unique_history
+    expected = EligibleTrie(inputs.tokens, "cpu").transitions(
+        logits, top, unique_history(batch)
+    )[0].sum(-1)
     torch.testing.assert_close(scores, expected)
     checkpoint = tmp_path / "best.pt"
     meta = dict(architecture=arch)

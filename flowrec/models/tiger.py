@@ -11,6 +11,7 @@ from transformers import (
 )
 
 from .base import FlowRecModel, Batch, RecModelOutput
+from .sid_beam import SIDBeamNormalization
 from .catalog import _CatalogActionIndex
 
 log = logging.getLogger(__name__)
@@ -714,47 +715,55 @@ class TigerModel(FlowRecModel):
         inputs = self._encoder_kwargs(batch, b)
         device = inputs["attention_mask"].device
 
+        if num_beams > 1 and not constrain_valid_sequences:
+            raise ValueError("Beam search requires valid semantic-ID continuations")
+        if num_beams > 1 and self.item_semantic_ids.numel() == 0:
+            raise ValueError("Beam search requires a non-empty semantic catalog")
         processors = LogitsProcessorList()
         if (constrain_valid_sequences or exclude_seen_items) and self.item_semantic_ids.numel() > 0:
-            try:
-                step_token_to_items = self._get_step_token_to_items()
+            step_token_to_items = self._get_step_token_to_items()
 
-                if constrain_valid_sequences:
+            if constrain_valid_sequences:
+                processors.append(
+                    TIGERValidSequenceLogitsProcessor(
+                        self.item_semantic_ids,  # registered buffer, already on correct device
+                        step_token_to_items=step_token_to_items,
+                    )
+                )
+
+            if exclude_seen_items:
+                visited_item_ids = self._history_semantic_row_ids(batch, device=device)
+                if num_beams > 1 and visited_item_ids is None:
+                    raise ValueError("Beam history exclusion requires mapped semantic rows")
+                if visited_item_ids is not None and visited_item_ids.numel() > 0:
+                    max_idx = self.item_semantic_ids.size(0) - 1
+                    out_of_range = (visited_item_ids >= 0) & (visited_item_ids > max_idx)
+                    if out_of_range.any():
+                        if num_beams > 1:
+                            raise ValueError("Beam history row outside semantic catalog")
+                        log.warning(
+                            "%d visited semantic row IDs exceed semantic-ID table size (%d); ignoring them.",
+                            out_of_range.sum().item(),
+                            self.item_semantic_ids.size(0),
+                        )
+                        visited_item_ids = visited_item_ids.masked_fill(out_of_range, -1)
+                    visited_item_ids = visited_item_ids.to(device)
+                    hypothesis_multiplier = num_beams if not do_sample else max(int(num_beams), int(num_return_sequences))
                     processors.append(
-                        TIGERValidSequenceLogitsProcessor(
+                        TIGERSeenItemsLogitsProcessor(
                             self.item_semantic_ids,  # registered buffer, already on correct device
+                            num_beams=hypothesis_multiplier,
+                            visited_item_ids=visited_item_ids,
                             step_token_to_items=step_token_to_items,
                         )
                     )
-
-                if exclude_seen_items:
-                    visited_item_ids = self._history_semantic_row_ids(batch, device=device)
-                    if visited_item_ids is not None and visited_item_ids.numel() > 0:
-                        max_idx = self.item_semantic_ids.size(0) - 1
-                        out_of_range = (visited_item_ids >= 0) & (visited_item_ids > max_idx)
-                        if out_of_range.any():
-                            log.warning(
-                                "%d visited semantic row IDs exceed semantic-ID table size (%d); ignoring them.",
-                                out_of_range.sum().item(),
-                                self.item_semantic_ids.size(0),
-                            )
-                            visited_item_ids = visited_item_ids.masked_fill(out_of_range, -1)
-                        visited_item_ids = visited_item_ids.to(device)
-                        hypothesis_multiplier = num_beams if not do_sample else max(int(num_beams), int(num_return_sequences))
-                        processors.append(
-                            TIGERSeenItemsLogitsProcessor(
-                                self.item_semantic_ids,  # registered buffer, already on correct device
-                                num_beams=hypothesis_multiplier,
-                                visited_item_ids=visited_item_ids,
-                                step_token_to_items=step_token_to_items,
-                            )
-                        )
-            except Exception:
-                log.warning(
-                    "Generation constraints failed; falling back to unconstrained generation.",
-                    exc_info=True,
-                )
-                processors = LogitsProcessorList()
+        if num_beams > 1:
+            available = self.item_semantic_ids.size(0)
+            if isinstance(processors[-1], TIGERSeenItemsLogitsProcessor):
+                available -= int(processors[-1].visited_mask.sum(1).max())
+            if available < num_return_sequences:
+                raise ValueError("Fewer eligible items than requested")
+            processors.append(SIDBeamNormalization())
 
         outputs = self.model.generate(
             **inputs,

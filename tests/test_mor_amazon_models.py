@@ -75,9 +75,9 @@ def test_nonzero_per_user_condition_beam_cache_scores_sampling_and_gradients():
         assert not any(p.grad is not None for p in ref.parameters())
 
 
-def test_full_vocabulary_includes_special_tokens_and_preserves_input_history():
+def test_normalized_beam_matches_native_when_history_allowed():
     ref, batch, trie = gpt_fixture()
-    ids, scores = decode(ref, batch, trie, decoder="beam", k=20, normalized=False, exclude_history=False)
+    ids, scores = decode(ref, batch, trie, decoder="beam", k=20, normalized=True, exclude_history=False)
     native = ref.generate(batch, num_beams=20, num_return_sequences=20)
     assert torch.equal(trie.tokens[ids], native)
     assert torch.isfinite(scores).all()
@@ -128,7 +128,7 @@ def test_archive_reproduction_resume_retains_exact_ranks_and_counts(tmp_path, mo
     ref, batch, trie = gpt_fixture()
     batch["target_item_ids"] = torch.tensor([2, 8])
     pop = torch.arange(trie.n + 1)
-    legacy_items = decode(ref, batch, trie, decoder="beam", k=20, normalized=False, exclude_history=False)[0]
+    legacy_items = decode(ref, batch, trie, decoder="beam", k=20, normalized=True, exclude_history=False)[0]
     totals = preflight._RankingTotals([5, 10, 20])
     totals.observe(batch["target_item_ids"], legacy_items, pop)
     expected = totals.metrics(trie.n)
@@ -153,7 +153,7 @@ def test_native_fallback_retains_eligible_and_uses_its_own_receipt(tmp_path, mon
     pop = torch.arange(trie.n + 1)
     target = torch.tensor([2, 8])
     batch["target_item_ids"] = target
-    ids, _ = decode(ref, batch, trie, decoder="beam", k=20, normalized=False, exclude_history=False)
+    ids, _ = decode(ref, batch, trie, decoder="beam", k=20, normalized=True, exclude_history=False)
     totals = preflight._RankingTotals([5, 10, 20])
     totals.observe(target, ids, pop)
     expected = totals.metrics(trie.n)
@@ -227,3 +227,11 @@ def test_independent_dense_fp64_oracle_keeps_nonzero_per_user_condition():
         with condition(oracle, omega.flip(0)):
             mismatched = _full_gpt_logp(oracle.base, batch, trie, unique_history(batch), ids)
         assert not torch.allclose(scores.double(), mismatched, atol=1e-5, rtol=0.)
+
+
+def test_gpt_beam_rejects_disabled_normalization():
+    ref, batch, trie = gpt_fixture()
+    with pytest.raises(ValueError, match="eligible_children"):
+        decode(ref, batch, trie, decoder="beam", normalized=False)
+    with pytest.raises(ValueError, match="valid semantic-ID"):
+        ref.generate(batch, num_beams=20, constrain_valid_sequences=False)

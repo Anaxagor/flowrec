@@ -65,7 +65,7 @@ def audit_selected(inputs, raw, pop, out, config, finished, tune, audit, device,
         path = Path(row["directory"])
         assert (
             row["history_policy"] == "exclude_observed_history"
-            and row["beam_normalization"] == "full_vocabulary"
+            and row["beam_normalization"] == "eligible_children"
         )
         assert row["input_manifest_sha256"] == inputs.manifest_sha256
         users = pd.read_parquet(path / "users.parquet").set_index("user_id")
@@ -155,7 +155,7 @@ def audit_selected(inputs, raw, pop, out, config, finished, tune, audit, device,
             output_dir=result,
             omegas=grid,
             decoders=("beam",),
-            normalized=False,
+            normalized=True,
         )
         ar.extend(measured(r, audit) for r in points)
         del state, model

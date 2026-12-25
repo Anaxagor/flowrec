@@ -8,6 +8,7 @@ import torch
 from transformers import GPT2Config, GPT2LMHeadModel, LogitsProcessor, LogitsProcessorList
 
 from .base import Batch, FlowRecModel, RecModelOutput
+from .sid_beam import SIDBeamNormalization
 from .catalog import _CatalogActionIndex
 
 
@@ -884,6 +885,8 @@ class GPT2RecModel(FlowRecModel):
         if top_p is not None and not 0.0 < top_p <= 1.0:
             raise ValueError("top_p must be in (0, 1]")
 
+        if num_beams > 1 and not constrain_valid_sequences:
+            raise ValueError("Beam search requires valid semantic-ID continuations")
         if (
             constrain_valid_sequences
             and self.item_semantic_ids.numel() == 0
@@ -918,6 +921,11 @@ class GPT2RecModel(FlowRecModel):
                     semantic_vocab_size=self._semantic_vocab_size,
                 )
             )
+
+        if num_beams > 1:
+            if num_return_sequences > self.item_semantic_ids.size(0):
+                raise ValueError("Fewer eligible items than requested")
+            processors.append(SIDBeamNormalization())
 
         generate_kwargs: dict[str, Any] = {
             "input_ids": prefix_ids,

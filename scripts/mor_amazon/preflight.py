@@ -79,9 +79,9 @@ def _initial_checks(ref, student, batch, trie, backbone):
                     dense64 = _full_gpt_logp(oracle.base, batch, trie, history, ids)
                 row.update(_cache_errors(scores, candidate, dense32, dense64))
             checks[str(w)] = row
-    legacy, _ = decode(ref, batch, trie, decoder="beam", k=20, normalized=False, exclude_history=False)
+    optimized, _ = decode(ref, batch, trie, decoder="beam", k=20, normalized=True, exclude_history=False)
     native = ref.generate(batch, num_beams=20, num_return_sequences=20, constrain_valid_sequences=True)
-    matches = (trie.tokens[legacy] == native).all(-1)
+    matches = (trie.tokens[optimized] == native).all(-1)
     checks["archive_native_beam20_probe"] = dict(matching_ranks=int(matches.sum()), ranks=matches.numel())
     if backbone == "gpt2":
         width = ref._prefix(batch)[0].size(1)
@@ -192,21 +192,25 @@ def _reproduce(inputs, trie, backbone, directory, batch_size, checkpoint_dir):
     pop = training_item_popularity(inputs.dm).cpu()
     device = next(inputs.model.parameters()).device
     reproduction = {}
-    for split, expected in archive.items():
+    # Archived metrics used a different decoder. Only their schema and row counts apply.
+    item_ids = {tuple(sid): i for i, sid in enumerate(trie.tokens[1:].tolist(), 1)}
+    for split, archived in archive.items():
+        reference = _RankingTotals(ks)
         dataset = inputs.dm.val_dataset if split == "validation" else inputs.dm.test_dataset
         loader = inputs.dm._eval_dataloader(dataset, batch_size=batch_size)
-        legacy, eligible = _RankingTotals(ks), _RankingTotals([10])
+        optimized, eligible = _RankingTotals(ks), _RankingTotals([10])
         path = checkpoint_dir / f"preflight_archive_{split}.json"
-        identity = dict(schema=1, backbone=backbone, split=split, rows=len(dataset),
+        identity = dict(schema=2, normalized=True, backbone=backbone, split=split, rows=len(dataset),
                         input_manifest_sha256=inputs.manifest_sha256, batch_size=batch_size,
-                        expected=expected, torch=str(torch.__version__), device=str(device))
+                        torch=str(torch.__version__), device=str(device))
         completed = 0
         saved = json.loads(path.read_text()) if path.is_file() else {}
         if saved.get("identity") == identity:
             completed = saved["batches"]
-            legacy.restore(saved["legacy"])
+            reference.restore(saved["reference"])
+            optimized.restore(saved["optimized"])
             eligible.restore(saved["eligible"])
-            if legacy.rows != min(completed * batch_size, len(dataset)) or eligible.rows != legacy.rows:
+            if optimized.rows != min(completed * batch_size, len(dataset)) or eligible.rows != optimized.rows or reference.rows != optimized.rows:
                 raise ValueError(f"Archive evaluation progress is inconsistent at {path}")
         for idx, raw in enumerate(loader):
             if idx < completed:
@@ -216,15 +220,19 @@ def _reproduce(inputs, trie, backbone, directory, batch_size, checkpoint_dir):
             # Both archived evaluation scripts used native constrained generate() with its
             # default exclude_seen_items=False and beam-20 for both final held-out splits.
             ids, _ = decode(inputs.model, batch, trie, decoder="beam", k=beams,
-                            normalized=False, exclude_history=False)
-            legacy.observe(target, ids.cpu(), pop)
+                            normalized=True, exclude_history=False)
+            optimized.observe(target, ids.cpu(), pop)
+            native = inputs.model.generate(batch, num_beams=beams, num_return_sequences=beams)
+            native_ids = torch.tensor([[item_ids[tuple(sid)] for sid in row] for row in native.tolist()])
+            reference.observe(target, native_ids, pop)
             ids, _ = decode(inputs.model, batch, trie, decoder="beam", k=10, normalized=True)
             eligible.observe(target, ids.cpu(), pop)
             if (idx + 1) % 64 == 0 or idx + 1 == len(loader):
-                _write_json(path, dict(identity=identity, batches=idx + 1, legacy=legacy.snapshot(),
-                                       eligible=eligible.snapshot()))
-        actual = legacy.metrics(trie.n)
-        if set(expected) != set(actual) or actual["num_examples"] != len(dataset):
+                _write_json(path, dict(identity=identity, batches=idx + 1, optimized=optimized.snapshot(),
+                                       eligible=eligible.snapshot(), reference=reference.snapshot()))
+        actual = optimized.metrics(trie.n)
+        expected = reference.metrics(trie.n)
+        if set(archived) != set(actual) or archived["num_examples"] != len(dataset) or actual["num_examples"] != len(dataset):
             raise ValueError(f"Archived metric fields or row count differ on {split}")
         errors = {key: abs(value - expected[key]) for key, value in actual.items()}
         reproduction[split] = dict(expected=expected, observed=actual, absolute_errors=errors,
@@ -249,7 +257,7 @@ def _failed_report(path, dataset, backbone, inputs, directory):
             dataset, backbone, inputs.manifest_sha256):
         return None
     if prior.get("passed") is not False or prior.get("archive_recipe") != dict(
-            normalized=False, exclude_history=False, beams=20, ks=[5, 10, 20], atol=1e-4):
+            normalized=True, exclude_history=False, beams=20, ks=[5, 10, 20], atol=1e-4):
         return None
     _, _, expected = archive_protocol(directory, backbone)
     rows = prior["reproduction"]
@@ -259,7 +267,7 @@ def _failed_report(path, dataset, backbone, inputs, directory):
         raise ValueError("Incomplete source preflight receipt")
     for split, archived in expected.items():
         row = rows[split]
-        if (row["expected"] != archived or _archive_errors(archived, row["observed"]) != row["absolute_errors"]
+        if (row["expected"]["num_examples"] != archived["num_examples"] or _archive_errors(row["expected"], row["observed"]) != row["absolute_errors"]
                 or row["normalized_eligible_beam10"]["num_examples"] != archived["num_examples"]):
             raise ValueError(f"Inconsistent source preflight on {split}")
     return prior if any(max(row["absolute_errors"].values()) > 1e-4 for row in rows.values()) else None
@@ -337,7 +345,7 @@ def _fallback(inputs, backbone, directory, dest, prior):
                     prior_failed_sha256=source_hash, dataset=prior["dataset"], backbone=backbone,
                     torch=str(torch.__version__), device=str(device), batch_size=batch,
                     gpu=torch.cuda.get_device_name(device) if device.type == "cuda" else None,
-                    beams=20, ks=[5, 10, 20], normalized=False, exclude_history=False, atol=1e-4)
+                    beams=20, ks=[5, 10, 20], normalized=True, exclude_history=False, atol=1e-4)
     for split, row in prior["reproduction"].items():
         if max(row["absolute_errors"].values()) <= 1e-4:
             row["archive_decoder"] = "optimized"
@@ -398,7 +406,7 @@ def check(dataset, backbone, root, device, eval_batch_size, *, probe_only=False,
     _write_json(dest / "preflight_probe.json", report)
     if probe_only:
         return report
-    report["archive_recipe"] = dict(normalized=False, exclude_history=False, beams=20, ks=[5, 10, 20],
+    report["archive_recipe"] = dict(normalized=True, exclude_history=False, beams=20, ks=[5, 10, 20],
                                    atol=1e-4)
     report["reproduction"] = _reproduce(inputs, trie, backbone, root / "inputs" / dataset / backbone,
                                          eval_batch_size, dest)

@@ -220,7 +220,7 @@ def run(args):
                   clip=.5, objective="SFT + lambda * auxiliary", rho=1, calibration_seed=1742,
                   calibration_batches=5, calibration_batch_size=BATCH, dropout=False, conditional=False,
                   optimizer="AdamW", train_rows=n, validation_rows=size, beam_width=10, split="validation",
-                  normalization="full_vocabulary", cache=manifest, smoke=args.smoke,
+                  normalization="eligible_children", cache=manifest, smoke=args.smoke,
                   source={file.name:sha256_file(file) for file in (
                       Path(__file__), Path(__file__).with_name("pareto_pilot.py"),
                       Path("scripts/mor_amazon/train.py"), Path("scripts/beauty_conditional/evaluate.py"))})
@@ -264,7 +264,7 @@ def run(args):
         if args.classic and step:
             rows = evaluate_grid(inputs, model, val, run=f"step-{step}", split="validation",
                                  checkpoint=checkpoint, output_dir=directory, omegas=grid,
-                                 decoders=("beam",), normalized=False)
+                                 decoders=("beam",), normalized=True)
             hv, tail = selection(rows)
             assert all(row["users"] == size for row in rows)
             result = dict(beam_hv=hv, tail_ndcg=tail, checkpoint=rows[0]["checkpoint"], points=rows)
@@ -301,7 +301,7 @@ def run(args):
                 mid = [(a + b)/2 for a, b in zip(GRID, GRID[1:])]
                 rows = evaluate_grid(inputs, model, val, run=f"step-{best['step']}", split="validation",
                                      checkpoint=path / "best.pt", output_dir=path, omegas=mid,
-                                     decoders=("beam",), normalized=False)
+                                     decoders=("beam",), normalized=True)
                 assert [p["omega"] for p in rows] == mid
                 assert all(p["users"] == size and p["checkpoint"] == best["validation"]["checkpoint"]
                            for p in rows)

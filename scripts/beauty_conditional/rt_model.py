@@ -265,7 +265,7 @@ def evaluate_grid(
     omegas=OMEGAS,
     decoders=("beam", "sample"),
     seed=42,
-    normalized=False,
+    normalized=True,
     metrics_only=False,
 ):
     """Run the standard single-pass evaluator with the appropriate condition at each point."""

@@ -83,7 +83,10 @@ def test_packed_beam_and_sample_share_teacher_forced_policy(tmp_path):
     ids, score = model.decode(batch, trie, decoder="beam", k=100)
     sids = inputs.tokens[ids - 1]
     logits = model.candidate_token_logits(batch, candidate_token_ids=sids)
-    expected_scores = logits.log_softmax(-1).gather(-1, sids.unsqueeze(-1)).squeeze(-1).sum(-1)
+    from scripts.beauty_conditional.train import EligibleTrie, unique_history
+    expected_scores = EligibleTrie(inputs.tokens, "cpu").transitions(
+        logits, ids, unique_history(batch)
+    )[0].sum(-1)
     torch.testing.assert_close(score, expected_scores)
     rows = evaluate_grid(
         inputs,

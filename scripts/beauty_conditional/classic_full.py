@@ -318,7 +318,7 @@ def historical_validation(model, batches, grid, checkpoint, manifest):
         ndcg = (hit * discount).sum(1).mean().item()
         points.append(dict(omega=w, ndcg5=ndcg, users=len(hit), split="validation",
                            checkpoint=digest, input_manifest_sha256=manifest, num_beams=5,
-                           exclude_seen_items=False, beam_normalization="full_vocabulary"))
+                           exclude_seen_items=False, beam_normalization="eligible_children"))
     return dict(ndcg5=float(np.mean([p["ndcg5"] for p in points])), checkpoint=digest,
                 points=points, beam_hv=None, tail_ndcg=None)
 
@@ -406,7 +406,7 @@ def run(args):
                   calibration_batches=1 if args.smoke else 5, calibration_batch_size=32 if args.smoke else BATCH,
                   dropout=False, conditional=True,
                   optimizer="AdamW", train_rows=n, validation_rows=size, beam_width=10, split="validation",
-                  normalization="full_vocabulary", architecture=dict(injection=args.injection, encoding=args.encoding), smoke=args.smoke,
+                  normalization="eligible_children", architecture=dict(injection=args.injection, encoding=args.encoding), smoke=args.smoke,
                   source={str(file.relative_to(Path.cwd())) if file.is_absolute() else str(file):sha256_file(file) for file in (
                       Path(__file__), Path(__file__).with_name("pareto_pilot.py"),
                       Path(__file__).with_name("rt_model.py"), Path("flowrec/models/tiger.py"),
@@ -503,7 +503,7 @@ def run(args):
         if step and config["conditional"]:
             rows = evaluate_grid(inputs, model, val, run=f"step-{step}", split="validation",
                                  checkpoint=checkpoint, output_dir=directory, omegas=GRID,
-                                 decoders=("beam",), normalized=False,
+                                 decoders=("beam",), normalized=True,
                                  metrics_only=args.metrics_only_validation)
             hv, tail = selection(rows)
             assert all(row["users"] == size for row in rows)

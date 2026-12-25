@@ -32,7 +32,8 @@ def queue(root,dataset,deadline):
             cell=base/bb
             cell.mkdir(exist_ok=True)
             try:
-                if not (cell/'preflight.json').exists() or not read(cell/'preflight.json').get('passed'):
+                receipt = read(cell/'preflight.json') if (cell/'preflight.json').exists() else {}
+                if not receipt.get('passed') or receipt.get('archive_recipe', {}).get('normalized') is not True:
                     launch(root,dataset,bb,'preflight',deadline)
                 launch(root,dataset,bb,'train',deadline,'--method',PRIMARY,'--seed','42')
                 if not (cell/'controls/beam-complete.json').is_file():

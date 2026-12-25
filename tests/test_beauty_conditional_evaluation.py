@@ -69,9 +69,10 @@ def test_decoding_matches_original_tiger_and_exact_log_probs():
             selected, score = decode(model, batch, trie, decoder="beam", temperature=t)
             sids = inputs.tokens[selected - 1]
             logits = model.candidate_token_logits(batch, candidate_token_ids=sids)
-            expected = (
-                (logits / t).log_softmax(-1).gather(-1, sids.unsqueeze(-1)).squeeze(-1).sum(-1)
-            )
+            from scripts.beauty_conditional.train import EligibleTrie, unique_history
+            expected = EligibleTrie(inputs.tokens, "cpu").transitions(
+                logits / t, selected, unique_history(batch)
+            )[0].sum(-1)
             torch.testing.assert_close(score, expected)
         drawn, _ = decode(
             model, batch, trie, decoder="sample", k=118, generator=torch.Generator().manual_seed(7)

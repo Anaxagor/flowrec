@@ -87,6 +87,8 @@ def record_point(inputs, directory, identity, expected_users):
 @torch.inference_mode()
 def evaluate_grid(inputs, model, loader, *, dataset,backbone,run,split,checkpoint,output_dir,
                   omegas=OMEGAS,decoders=('beam','sample'),seed=42,normalized=True):
+    if "beam" in decoders and normalized is not True:
+        raise ValueError("Beam requires eligible_children normalization")
     from .models import condition,decode
     device = next(model.parameters()).device
     trie = EligibleTrie(inputs.tokens,device)

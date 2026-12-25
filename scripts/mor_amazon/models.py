@@ -8,6 +8,7 @@ from torch import nn
 from transformers.cache_utils import DynamicCache
 
 from flowrec.models.gpt2 import GPT2RecModel
+from flowrec.models.sid_beam import eligible_log_probs
 from scripts.beauty_conditional.evaluate import decode as tiger_decode
 from scripts.beauty_conditional.rt21_losses import valid_logp as tiger_logp
 from scripts.beauty_conditional.rt22_model import RT22ConditionalTiger, _ConditionedLMHead
@@ -189,6 +190,8 @@ def policy_sample(model, state, trie, history, m):
 def decode(model, batch, trie, *, decoder, k=10, temperature=1.0, generator=None,
            normalized=True, exclude_history=True):
     """Rank eligible paths, or sequentially sample unique recommendations at serving time."""
+    if decoder == "beam" and normalized is not True:
+        raise ValueError("Beam requires eligible_children normalization")
     if k <= 0 or temperature <= 0 or decoder not in ("beam", "sample"):
         raise ValueError("Invalid decoder, k or temperature")
     base = _base(model)
@@ -218,11 +221,8 @@ def decode(model, batch, trie, *, decoder, k=10, temperature=1.0, generator=None
         children, labels = child_table[nodes], token_table[nodes]
         eligible = trie.eligible(depth, children, history)
         logits = state.logits.float() / temperature
-        if normalized:
-            logp = logits.gather(-1, labels).masked_fill(~eligible, -torch.inf).log_softmax(-1)
-        else:
-            logp = logits.log_softmax(-1).gather(-1, labels)
-        candidates = (scores.unsqueeze(-1) + logp.masked_fill(~eligible, -torch.inf)).flatten(1)
+        logp = eligible_log_probs(logits.gather(-1, labels).masked_fill(~eligible, -torch.inf))
+        candidates = (scores.unsqueeze(-1) + logp).flatten(1)
         scores, choice = candidates.topk(min(k, candidates.size(1)), dim=1)
         nodes = children.flatten(1).gather(1, choice).clamp_min(0)
         if depth + 1 < len(trie.children):

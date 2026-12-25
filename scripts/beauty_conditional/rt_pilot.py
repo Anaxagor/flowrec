@@ -49,7 +49,7 @@ def train(inputs, shortlist, provenance, method, root, smoke, device, *, normali
     _write(dest / "config.json", dict(method=method, seed=SEED, split="beauty2014_leave_one_out",
            train_steps=steps, batch_size=batch_size, group_size=8, conditioning_lr=3e-4, base_lr=5e-5,
            grad_clip=0.5, adamw_weight_decay=0.01, sft_weight=0, calibration=False,
-           reference=reference, reward=reward, normalized=normalized,
+           reference=reference, reward=reward, normalized=normalized, beam_normalization="eligible_children",
            proposal=(f"4 policy + {anchor} + eligible SASRec max + train target + uniform"
                      if method != "rt_grpo" else "8 fresh on-policy; one standardized logU ratio update"),
            residual_loss="SmoothL1 on centered residuals, beta=2" if balanced else None,
@@ -109,7 +109,7 @@ def train(inputs, shortlist, provenance, method, root, smoke, device, *, normali
             digest = sha256_file(dest / "last.pt")
             start = time.monotonic()
             rows = evaluate_grid(inputs, model, val, run=method, split="validation", checkpoint=digest,
-                                 output_dir=dest / f"step-{step}", seed=42, normalized=normalized)
+                                 output_dir=dest / f"step-{step}", seed=42, normalized=True)
             _sync(device)
             eval_time += time.monotonic() - start
             hv, tail = selection(rows)
@@ -189,7 +189,7 @@ def main(args):
             model = RTConditionalTiger(inputs.model).to(device).eval()
         model.load_state_dict(torch.load(path, map_location=device, weights_only=True)["model"])
         evaluate_grid(inputs, model, inputs.dm.test_dataloader(), run=method, split="test",
-                      checkpoint=path, output_dir=root/"test", seed=42, normalized=args.normalized)
+                      checkpoint=path, output_dir=root/"test", seed=42, normalized=True)
 
 
 if __name__ == "__main__":

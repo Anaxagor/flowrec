@@ -45,7 +45,7 @@ def components(model, trie, batch, q, loss, check=False):
 def evaluate(inputs, model, loader, pop, directory, step, checkpoint):
     print("validation", directory.name, step, flush=True)
     ev = Evaluator(inputs, model, loader, run=f"step-{step}", split="validation",
-                   checkpoint=checkpoint, output_dir=directory, seed=42, normalized=False)
+                   checkpoint=checkpoint, output_dir=directory, seed=42, normalized=True)
     row = ev.point("beam")
     folder = Path(row["directory"])
     rec = pd.read_parquet(folder / "recommendations.parquet", columns=["item_id", "in_history"])
@@ -143,7 +143,7 @@ def run(args):
                                     exact_rho=args.rho, lr=3e-5, weight_decay=.01, max_grad_norm=.5,
                                     dropout=False, conditional=False, alpha=1, cells=cells, smoke=args.smoke,
                                     split="validation", size=size, eval_batch_size=512, beam_width=10,
-                                    normalization="full_vocabulary", hv_tolerance=.0001, validate_every=512,
+                                    normalization="eligible_children", hv_tolerance=.0001, validate_every=512,
                                     source=sha256_file(__file__), schedule=sha256_file(out / "schedule.npy")))
 
     def validate(model, directory, step, checkpoint):

@@ -63,7 +63,10 @@ def test_mixed_omega_beam_scores_and_reloading():
     ids, score = reloaded.decode(batch, trie, decoder="beam", k=10)
     sids = inputs.tokens[ids-1]
     direct = model.candidate_token_logits(batch, candidate_token_ids=sids)
-    expected = direct.log_softmax(-1).gather(-1, sids.unsqueeze(-1)).squeeze(-1).sum(-1)
+    from scripts.beauty_conditional.train import EligibleTrie, unique_history
+    expected = EligibleTrie(inputs.tokens, "cpu").transitions(
+        direct, ids, unique_history(batch)
+    )[0].sum(-1)
     torch.testing.assert_close(score, expected)
     for i, w in enumerate(batch["omega"]):
         with model.decoder_condition(float(w)):

@@ -105,3 +105,16 @@ python -m pytest -q tests/test_beauty_preference_conditioning.py \
     tests/test_beauty_training_protocol.py tests/test_beauty_mogfn_diagnostics.py \
     tests/test_beauty_sequential_front.py tests/test_beauty_pareto_sampler.py
 ```
+
+## Beam search
+
+At each SID prefix, mask tokens without eligible catalog descendants, then
+apply log-softmax over the remaining children before accumulating scores.
+When history exclusion is enabled, seen items are removed before normalization.
+A single eligible edge has log probability zero. Dead beams stay at minus infinity.
+This applies to validation, test, candidate pools and native TIGER and GPT-2 beams.
+The history policy and beam width are separate experimental choices.
+
+Only reuse beam receipts with explicit eligible-child normalization. Re-evaluate
+fixed checkpoints and repeat checkpoint selection if it depended on legacy beam
+metrics. Do not mix legacy beam scores or derived comparisons into new results.

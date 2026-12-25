@@ -56,7 +56,10 @@ def test_alpha_condition_reaches_packed_beam_and_sample_grid(tmp_path):
     items, scores = model.decode(batch, trie, decoder="beam", k=100)
     sids = inputs.tokens[items - 1]
     logits = model.candidate_token_logits(batch, candidate_token_ids=sids)
-    expected = logits.log_softmax(-1).gather(-1, sids.unsqueeze(-1)).squeeze(-1).sum(-1)
+    from scripts.beauty_conditional.train import EligibleTrie, unique_history
+    expected = EligibleTrie(inputs.tokens, "cpu").transitions(
+        logits, items, unique_history(batch)
+    )[0].sum(-1)
     torch.testing.assert_close(scores, expected)
     rows = evaluate_alpha_grid(inputs, model, [batch], run="conditional", split="val", checkpoint="toy",
                                output_dir=tmp_path, alphas=(2., 8.), seed=31)

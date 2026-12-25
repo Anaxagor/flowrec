@@ -236,7 +236,7 @@ def planned_runs(base, bundle, training=None):
             f"Expected a full Beauty TIGER run in {config}",
         )
         require(
-            cfg["normalization"] == "full_vocabulary" and cfg["beam_width"] == (5 if historical else 10),
+            cfg["normalization"] == "eligible_children" and cfg["beam_width"] == (5 if historical else 10),
             f"Unexpected decoding protocol in {config}",
         )
         require(
@@ -296,7 +296,7 @@ def planned_runs(base, bundle, training=None):
                     )
                     require(
                         p["input_manifest_sha256"] == bundle
-                        and p["beam_normalization"] == "full_vocabulary",
+                        and p["beam_normalization"] == "eligible_children",
                         f"Validation inputs or beam normalization differ in {d}",
                     )
                 key = str(d.relative_to(base))
@@ -320,7 +320,7 @@ def planned_runs(base, bundle, training=None):
                     num_return_sequences=10,
                     exclude_seen_items=True,
                     constrain_valid_sequences=True,
-                    beam_normalization="full_vocabulary",
+                    beam_normalization="eligible_children",
                     checkpoint_path=str(checkpoint),
                     config_path=str(config),
                 )

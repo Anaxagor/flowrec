@@ -36,7 +36,7 @@ class AlphaConditionalTiger(RTConditionalTiger):
 
 @torch.inference_mode()
 def evaluate_alpha_grid(inputs, model, loader, *, run, split, checkpoint, output_dir,
-                        alphas=(0, 1, 2, 4, 8), decoders=("beam", "sample"), seed=42, normalized=False):
+                        alphas=(0, 1, 2, 4, 8), decoders=("beam", "sample"), seed=42, normalized=True):
     """Export one evaluation point per decoder and fixed inference alpha."""
     evaluator = Evaluator(inputs, model, loader, run, split, checkpoint, output_dir, seed,
                           normalized=normalized)

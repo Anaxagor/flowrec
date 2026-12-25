@@ -15,6 +15,7 @@ import pyarrow as pa
 import pyarrow.parquet as pq
 import torch
 
+from flowrec.models.sid_beam import eligible_log_probs
 from flowrec.evaluation.topk_recommendations import TopKRecommendationWriter, sha256_file
 
 TEMPERATURES = (0.5, 0.75, 1, 1.25, 1.5, 2, 2.5)
@@ -108,8 +109,10 @@ def _logits(model, encoded, prefixes):
 
 
 @torch.inference_mode()
-def decode(model, batch, trie, *, decoder, k=10, temperature=1.0, generator=None, normalized=False):
-    """Beam optionally normalizes over eligible children. Samples always mask before the draw."""
+def decode(model, batch, trie, *, decoder, k=10, temperature=1.0, generator=None, normalized=True):
+    """Beam and sampling both normalize over eligible children."""
+    if decoder == "beam" and normalized is not True:
+        raise ValueError("Beam requires eligible_children normalization")
     if temperature <= 0 or k <= 0 or decoder not in ("beam", "sample"):
         raise ValueError("Invalid decoder, k or temperature")
     encoded = model._history_encoder_outputs(batch)
@@ -140,15 +143,8 @@ def decode(model, batch, trie, *, decoder, k=10, temperature=1.0, generator=None
                 nodes = children[:, 0].gather(1, choice)
                 token = labels[:, 0].gather(1, choice)
             else:
-                if normalized:
-                    allowed = logits.gather(-1, labels).masked_fill(~eligible, -torch.inf)
-                    # An inactive beam can have no eligible children. Its entire row
-                    # must remain -inf after log_softmax rather than propagating NaN.
-                    logp = allowed.log_softmax(-1).masked_fill(~eligible, -torch.inf)
-                else:
-                    logp = (
-                        logits.log_softmax(-1).gather(-1, labels).masked_fill(~eligible, -torch.inf)
-                    )
+                allowed = logits.gather(-1, labels).masked_fill(~eligible, -torch.inf)
+                logp = eligible_log_probs(allowed)
                 candidates = (score.unsqueeze(-1) + logp).flatten(1)
                 score, choice = candidates.topk(min(k, candidates.shape[1]), dim=1)
                 parent = choice // children.shape[-1]
@@ -239,23 +235,18 @@ def _parquet(path):
 
 
 def _matches_identity(saved, expected):
-    # Receipts written before the normalized-beam pilot used the full-vocabulary
-    # beam policy. Their Sample runs already normalized over eligible children.
-    legacy = dict(
-        beam_normalization="full_vocabulary",
-        token_normalization=(
-            "eligible_children" if saved.get("decoder") == "sample" else "full_vocabulary"
-        ),
-    )
-    return all(saved.get(key, legacy.get(key)) == value for key, value in expected.items())
+    # Untagged beam receipts cannot prove which distribution was used.
+    return all(saved.get(key) == value for key, value in expected.items())
 
 
 class Evaluator:
     def __init__(
-        self, inputs, model, loader, run, split, checkpoint, output_dir, seed, *, normalized=False
+        self, inputs, model, loader, run, split, checkpoint, output_dir, seed, *, normalized=True
     ):
         self.model, self.loader = model, loader
-        self.normalized = normalized
+        if normalized is not True:
+            raise ValueError("Beam requires eligible_children normalization")
+        self.normalized = True
         self.device = next(model.parameters()).device
         self.inputs = inputs
         self.tokens = inputs.tokens.detach().cpu()
@@ -279,7 +270,7 @@ class Evaluator:
             seed=seed,
             input_manifest_sha256=input_id,
             history_policy="exclude_observed_history",
-            beam_normalization="eligible_children" if normalized else "full_vocabulary",
+            beam_normalization="eligible_children",
             dataset_size=len(loader.dataset) if hasattr(loader, "dataset") else None,
             batch_size=getattr(loader, "batch_size", None),
         )
@@ -407,11 +398,7 @@ class Evaluator:
             temperature=1,
             omega=None,
             token_normalization=self.meta["beam_normalization"],
-            log_probability=(
-                "sum of eligible-child log_softmax at each SID token"
-                if self.normalized
-                else "sum of full-vocabulary log_softmax at each SID token"
-            ),
+            log_probability="sum of eligible-child log_softmax at each SID token",
         )
 
     def pool(self):
@@ -478,7 +465,7 @@ def evaluate_grid(
     omegas=OMEGAS,
     decoders=("beam", "sample"),
     seed=42,
-    normalized=False,
+    normalized=True,
 ):
     """One reproducible stream per point, using a fresh generator with the same seed."""
     evaluator = Evaluator(
@@ -514,40 +501,10 @@ def verify_beam(evaluator, baseline, max_users=4):
         for k, v in first.items()
     }
     names = evaluator.users(batch)
-    if evaluator.normalized:
-        from flowrec.models.tiger import (
-            TIGERSeenItemsLogitsProcessor,
-            TIGERValidSequenceLogitsProcessor,
-        )
-
-        tiger = evaluator.model
-        catalog = tiger.item_semantic_ids
-        groups = tiger._get_step_token_to_items()
-        input_ids, mask = tiger._encoder_inputs(batch, len(names))
-        history = tiger._history_semantic_row_ids(batch, device=input_ids.device)
-        if history is None:
-            raise ValueError("Reference beam requires mapped history rows")
-        processors = [
-            TIGERValidSequenceLogitsProcessor(catalog, groups),
-            TIGERSeenItemsLogitsProcessor(catalog, 10, history, groups),
-        ]
-        result = tiger.model.generate(
-            input_ids=input_ids,
-            attention_mask=mask,
-            num_beams=10,
-            num_return_sequences=10,
-            max_new_tokens=catalog.size(1),
-            logits_processor=processors,
-            renormalize_logits=True,
-            do_sample=False,
-        )
-        reference = result[:, 1:].reshape(len(names), 10, catalog.size(1)).cpu()
-        description = "HF beam search with TIGER valid/seen processors and renormalize_logits=True"
-    else:
-        reference = evaluator.model.generate(
-            batch, num_beams=10, num_return_sequences=10, exclude_seen_items=True
-        ).cpu()
-        description = "TigerModel.generate with beam=10 and history exclusion"
+    reference = evaluator.model.generate(
+        batch, num_beams=10, num_return_sequences=10, exclude_seen_items=True
+    ).cpu()
+    description = "TigerModel.generate with beam=10 and history exclusion"
     recs = pd.read_parquet(
         Path(baseline["directory"]) / "recommendations.parquet",
         columns=["user_id", "rank", "item_id"],
@@ -586,7 +543,7 @@ def evaluate_frozen(
     seed=42,
     temperatures=TEMPERATURES,
     alphas=ALPHAS,
-    normalized=False,
+    normalized=True,
 ):
     evaluator = Evaluator(
         inputs, model, loader, "frozen", split, checkpoint, output_dir, seed, normalized=normalized

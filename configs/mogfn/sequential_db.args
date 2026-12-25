@@ -1,3 +1,6 @@
 --tau=8
 --injection=output_concat
 --sequential-study=db
+--loss=db
+--accuracy-floor=0.95
+--metrics-only-validation

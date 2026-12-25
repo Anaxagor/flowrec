@@ -13,6 +13,7 @@ import torch
 from torch import nn
 from torch.utils.data import DataLoader
 
+from flowrec.models.sid_beam import eligible_log_probs
 from scripts.beauty_conditional.evaluate import SIDTrie, evaluate_grid, hypervolume
 
 OMEGAS = (0., .2, .4, .6, .8, 1.)
@@ -147,21 +148,35 @@ class EligibleTrie(SIDTrie):
         valid = child.ge(0) & count[child.clamp_min(0)].gt(used)
         return tokens.clamp_min(0), child.clamp_min(0), valid
 
-    def transitions(self, logits, items, history, q=None):
+    def transitions(self, logits, items, history, q=None, *, strict=True):
+        if not strict and q is not None:
+            raise ValueError("Non-strict mode is for scoring, not training")
+        if ((items < 1) | (items > self.n)).any():
+            raise ValueError("Candidate outside the SID catalog")
+        if q is not None:
+            q = q.detach()
         parents = torch.zeros_like(items)
         selected, targets, cross_entropies = [], [], []
         for d in range(len(self.edges)):
             tokens, child, valid = self.branches(d, parents, history)
-            log_p = logits[:, :, d].gather(-1, tokens).masked_fill(~valid, -torch.inf).log_softmax(-1)
+            log_p = eligible_log_probs(logits[:, :, d].gather(-1, tokens).masked_fill(~valid, -torch.inf))
             truth = self.tokens[items, d, None]
-            chosen = (tokens.eq(truth) & valid).long().argmax(-1, keepdim=True)
-            selected.append(log_p.gather(-1, chosen).squeeze(-1))
+            match = tokens.eq(truth) & valid
+            missing = ~match.any(-1)
+            if strict and missing.any():
+                row, col = missing.nonzero()[0].tolist()
+                raise ValueError(f"Forbidden SID row={row} item={items[row,col].item()} depth={d}")
+            chosen = match.long().argmax(-1, keepdim=True)
+            selected.append(log_p.gather(-1, chosen).squeeze(-1).masked_fill(missing, -torch.inf))
             if q is not None:
                 # Sum sibling masses independently in float64. Tiny leaves survive tau=8.
                 masses = q.new_zeros((q.size(0), self.edges[d][2].numel()))
                 masses.scatter_add_(1, self.paths[d][1:].expand_as(q), q)
                 branch = masses.gather(1, child.flatten(1)).reshape_as(child).masked_fill(~valid, 0)
-                branch = branch / branch.sum(-1, keepdim=True)
+                mass = branch.sum(-1, keepdim=True)
+                if not (mass > 0).all():
+                    raise ValueError("Zero target mass at sampled SID prefix")
+                branch = branch / mass
                 targets.append(branch.gather(-1, chosen).squeeze(-1).log())
                 cross_entropies.append(-(branch * log_p.masked_fill(~valid, 0)).sum(-1))
             parents = child.gather(-1, chosen).squeeze(-1)

@@ -267,10 +267,13 @@ def evaluate_grid(
     seed=42,
     normalized=True,
     metrics_only=False,
+    num_beams=10,
+    num_return_sequences=10,
 ):
     """Run the standard single-pass evaluator with the appropriate condition at each point."""
     evaluator = Evaluator(
-        inputs, model, loader, run, split, checkpoint, output_dir, seed, normalized=normalized
+        inputs, model, loader, run, split, checkpoint, output_dir, seed, normalized=normalized,
+        num_beams=num_beams, num_return_sequences=num_return_sequences
     )
     was_training = model.training
     model.eval()

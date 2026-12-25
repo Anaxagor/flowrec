@@ -109,8 +109,13 @@ def _logits(model, encoded, prefixes):
 
 
 @torch.inference_mode()
-def decode(model, batch, trie, *, decoder, k=10, temperature=1.0, generator=None, normalized=True):
+def decode(model, batch, trie, *, decoder, k=10, temperature=1.0, generator=None, normalized=True,
+           num_beams=None, num_return_sequences=None):
     """Beam and sampling both normalize over eligible children."""
+    k = k if num_return_sequences is None else num_return_sequences
+    width = k if num_beams is None else num_beams
+    if decoder == "beam" and width < k:
+        raise ValueError("num_beams must cover num_return_sequences")
     if decoder == "beam" and normalized is not True:
         raise ValueError("Beam requires eligible_children normalization")
     if temperature <= 0 or k <= 0 or decoder not in ("beam", "sample"):
@@ -146,7 +151,7 @@ def decode(model, batch, trie, *, decoder, k=10, temperature=1.0, generator=None
                 allowed = logits.gather(-1, labels).masked_fill(~eligible, -torch.inf)
                 logp = eligible_log_probs(allowed)
                 candidates = (score.unsqueeze(-1) + logp).flatten(1)
-                score, choice = candidates.topk(min(k, candidates.shape[1]), dim=1)
+                score, choice = candidates.topk(min(width, candidates.shape[1]), dim=1)
                 parent = choice // children.shape[-1]
                 nodes = children.flatten(1).gather(1, choice).clamp_min(0)
                 token = labels.flatten(1).gather(1, choice)
@@ -156,6 +161,7 @@ def decode(model, batch, trie, *, decoder, k=10, temperature=1.0, generator=None
             prefixes = torch.cat((prefixes, token.unsqueeze(-1)), dim=-1)
         items = trie.leaf_items[nodes]
         if decoder == "beam":
+            items, score = items[:, :k], score[:, :k]
             if not torch.isfinite(score).all():
                 raise ValueError("Beam returned fewer than k valid unique items")
             return items, score
@@ -241,7 +247,7 @@ def _matches_identity(saved, expected):
 
 class Evaluator:
     def __init__(
-        self, inputs, model, loader, run, split, checkpoint, output_dir, seed, *, normalized=True
+        self, inputs, model, loader, run, split, checkpoint, output_dir, seed, *, normalized=True, num_beams=10, num_return_sequences=10
     ):
         self.model, self.loader = model, loader
         if normalized is not True:
@@ -270,6 +276,7 @@ class Evaluator:
             seed=seed,
             input_manifest_sha256=input_id,
             history_policy="exclude_observed_history",
+            num_beams=num_beams, num_return_sequences=num_return_sequences,
             beam_normalization="eligible_children",
             dataset_size=len(loader.dataset) if hasattr(loader, "dataset") else None,
             batch_size=getattr(loader, "batch_size", None),
@@ -336,7 +343,12 @@ class Evaluator:
         generator = torch.Generator(device=self.device).manual_seed(self.seed)
         start = time.monotonic()
         frames = []
+        returns = self.meta["num_return_sequences"]
+        if returns not in (10, 20) or (returns == 20 and decoder != "beam"):
+            raise ValueError("Top-20 evaluation requires beam search")
         columns = ["user_id", "ndcg", "ndcg5", "tail", "ild", "novelty"]
+        if returns == 20:
+            columns.append("ndcg20")
         try:
             with (nullcontext() if metrics_only else _parquet(users_path)) as append:
                 if pool is None:
@@ -350,7 +362,7 @@ class Evaluator:
                             batch,
                             self.trie,
                             decoder=decoder,
-                            k=10,
+                            k=returns, num_beams=self.meta["num_beams"],
                             temperature=1 if temperature is None else temperature,
                             generator=generator,
                             normalized=self.normalized,
@@ -358,8 +370,12 @@ class Evaluator:
                     items = items.cpu()
                     users = self.users(batch)
                     metrics = dict(user_id=users, **_point_metrics(
-                        items, batch, self.novelty, self.tail, self.vectors
+                        items[:, :10], batch, self.novelty, self.tail, self.vectors
                     ))
+                    if returns == 20:
+                        hit = items.eq(batch["target_item_ids"].reshape(-1, 1).cpu())
+                        discount = 1 / torch.arange(2, 22, dtype=torch.float64).log2()
+                        metrics["ndcg20"] = (hit * discount).sum(1).numpy()
                     if writer is not None:
                         writer.observe(dict(batch, raw_user_ids=users), self.tokens[items - 1])
                         append(metrics)
@@ -387,6 +403,9 @@ class Evaluator:
             seconds=time.monotonic() - start,
             directory=str(directory),
         )
+        row.update(hr5=float((df.ndcg5 > 0).mean()), hr10=float((df.ndcg > 0).mean()))
+        if returns == 20:
+            row.update(ndcg20=float(df.ndcg20.mean()), hr20=float((df.ndcg20 > 0).mean()))
         _write_json(receipt, row)
         return row
 

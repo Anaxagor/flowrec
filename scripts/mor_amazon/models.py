@@ -152,7 +152,7 @@ def valid_logp(model, state, trie, history, items):
         lp = tiger_logp(base, state, trie, history, items)
     else:
         logits = candidate_logits(model, state, trie.tokens[items])
-        selected, _, _ = trie.transitions(logits, items, history)
+        selected, _, _ = trie.transitions(logits, items, history, strict=torch.is_grad_enabled())
         lp = selected.sum(-1)
     return lp.masked_fill(blocked, -torch.inf)
 

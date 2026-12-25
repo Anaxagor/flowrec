@@ -43,39 +43,84 @@ python -m scripts.beauty_conditional.pareto_test --base "$ROOT" --root "$ROOT" \
     --training concat --recommendations-output "$ROOT/test-concat"
 ```
 
-The smoke check uses seed 42, 64 training examples and 8 validation histories for
-one epoch. Full runs default to CUDA. The Output Concat example trains DB and
-Prefix CE with seeds 42, 43 and 44. To match it, run the fixed recipe without
-`--smoke` for each of 0, 0.25, 0.5, 0.75 and 1, replacing `--fixed-omega=0.5`
-in the example and changing the output path. Test each completed directory with
-its own `--training` name and recommendation destination.
+The single-loss smoke check uses seed 42, 64 training examples and 256
+validation histories for one epoch. The full Output Concat example uses Prefix CE
+on seeds 42, 43 and 44. Override the recipe with `--loss=db` or `--loss=tb`.
+For target sampling, use the matching `sequential_<loss>.args` recipe.
 
-| Comparison | Examples or flags | Selection and decoding |
+## Reproduce the 108-run comparison
+
+Each queue covers 12 settings on the same three seeds. Choose one loss per GPU.
+The following command **only prints** the training and test commands.
+
+```bash
+OUT=artifacts/beauty-queues
+python -m scripts.beauty_conditional.queue_args prefix_ce \
+    --root "$ROOT" --output "$OUT" --test-after-training
+```
+
+Append `--execute` to run. Use `db` and `tb` for the other two queues.
+Each loss has a separate lock and a saved plan in `$OUT/<loss>/queue.json`.
+Use separate devices when running concurrently. Reuse an output directory
+only for the identical plan, inputs and source revision.
+
+| Settings per loss | Model | Auxiliary training paths |
 | --- | --- | --- |
-| Geometric, linear, hierarchical | `geometric`, `linear`, `hierarchical` | Validation grid HV, beam 10, exclude seen |
-| Conditioning | `encoder_thermometer`, `--injection`, `--encoding` | Same protocol unless overridden |
-| Historical control | `fixed_050`, `output_concat`, `decoder_film`, `output_film`, `hypernetwork` | Validation NDCG@5 at beam 5, test beam 20, allow seen |
-| MLP and reward ablations | `mlp_ablation`, `reward_pair` | Historical protocol |
-| Ray, Integrated, matched geometric | `sequential_db`, `sequential_prefix_ce` | Grid HV, three auxiliary paths drawn from the target with replacement |
-| SASRec logit temperature | `logit_pilot` | Split validation pilot with a held-out audit |
+| 5 | Fixed ω at 0, 0.25, 0.5, 0.75, 1 | Purchase and three curriculum negatives without replacement |
+| 4 | Output Concat, Decoder Additive, Decoder FiLM, Output FiLM with raw preferences | Same curriculum |
+| 3 | Output Concat with Classic (F1), Ray or Integrated | Three independent target draws with replacement. Purchase used for SFT only |
 
-Use `--help` for the supported combinations. The classic curriculum draws three
-negatives without replacement and includes the purchased item. The sequential
-recipes reserve that item for the SFT loss. The historical examples explicitly set
-`--historical-beam`. Compare methods under the same decoding and selection rules.
+All variants use SFT plus a calibrated auxiliary loss. The first nine and Classic
+use the geometric reward with τ = 8. Ray iteratively selects ten items along one
+preference direction. Integrated averages the rank-discounted targets over directions.
 
-For conditional beam-10 sweeps, `--metrics-only-validation` skips the per-user files
-at each training epoch. Keep the default for the split-validation pilot, which needs
-those files for its paired audit. Use the same TIGER and conditioner sources for
-training and evaluation.
+For each history and preference, let `q(i) = R(i) / sum_j R(j)` over **all eligible
+catalog items**. A semantic ID has a unique path, so the backward probability is one.
+TB minimizes the mean squared difference between the summed forward log probabilities
+and `log q(i)`. The normalizer is exact, including items outside the sampled paths.
+DB matches log probabilities per step. Prefix CE matches the full child distribution
+at visited prefixes. A forbidden SID or a sampled path with zero target mass fails training.
 
-Training writes `config.json`, per-seed histories, `best.pt` and `summary.json`.
-Final evaluation validates the selected checkpoints, then writes `points.json`,
-`grid_hv.json` and top-k Parquet files with provenance from the same generation pass.
-Grid HV uses NDCG@10 and Novelty@10. Coverage@10 is reported separately.
-The full test command excludes smoke runs and the split-validation pilot.
+### Selection and test
+
+- Exclude history before normalization. Default validation uses beam 10 and test uses beam 20.
+- Select the largest validation HV in NDCG@10 × Novelty@10. At ω = 1 require at least
+  95% of the initial SFT NDCG@10. The floor only applies to the Fixed model at ω = 1
+  and to the relevance endpoint of each conditional model.
+- For Fixed, each run selects by its single-point area. Compute the joint test HV
+  only for a complete five-weight grid per loss and seed. Pass all five directories
+  together with repeated `--training` flags when running `pareto_test` manually.
+- A run with no eligible epoch records `no_feasible_checkpoint` and contributes no
+  test points. Otherwise training writes `best.pt`. Test verifies source, checkpoint,
+  selection history and export checksums. It writes `points.json`, `grid_hv.json`
+  and recommendation Parquets from the same generation pass.
+
+### Offline Pareto report
+
+For the default 10/20 protocol the following optional steps add CPU baselines and
+validation coverage. Run the coverage replay on CUDA once per completed loss queue.
+It checks NDCG and novelty against the selected epoch and writes a separate receipt.
+Test coverage is already in the test points.
+
+```bash
+python -m scripts.beauty_conditional.baseline_points --root "$ROOT" --output "$OUT/baselines.json"
+python -m scripts.beauty_conditional.validation_coverage prefix_ce --root "$ROOT" --output "$OUT"
+python -m scripts.beauty_conditional.pareto_report --root "$ROOT" --base "$OUT" --output "$OUT/pareto.html"
+```
+
+Open the HTML file locally. Regenerate it to include newly completed runs.
+The report compares the nine curriculum settings. Target sampling stays separate.
+Choose Coverage@10 or Novelty@10, validation or test, and individual seeds or
+the complete three-seed mean. Lines follow ω. The frontier uses nondominated
+visible points. No server, SSH credentials or model inference is needed to plot.
 
 ## Additional experiments
+
+The linear, hierarchical and logit pilot recipes have separate selection protocols.
+The MLP and reward-pair controls in `configs/mogfn/historical/` use validation
+NDCG@5 at beam 5 and allow seen items. Their `--historical-beam` flag changes width
+and history policy. Eligible-child normalization remains mandatory. Keep results
+from those protocols separate from the 108-run comparison.
 
 Build the Survival and Depth cache with a C++17 compiler and reuse it for both losses.
 For a small check, pass `--smoke` to both commands and use fresh directories.
@@ -103,7 +148,9 @@ python -m scripts.beauty_conditional.diagnostics.oracle --root "$ROOT" \
     --users 16 --output "$ROOT/oracle.csv"
 python -m pytest -q tests/test_beauty_preference_conditioning.py \
     tests/test_beauty_training_protocol.py tests/test_beauty_mogfn_diagnostics.py \
-    tests/test_beauty_sequential_front.py tests/test_beauty_pareto_sampler.py
+    tests/test_beauty_sequential_front.py tests/test_beauty_pareto_sampler.py \
+    tests/test_beauty_eligible108.py tests/test_beauty_pareto_report.py
+node scripts/beauty_conditional/report_assets/test_pareto.js
 ```
 
 ## Beam search

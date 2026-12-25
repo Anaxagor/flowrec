@@ -14,6 +14,7 @@ import torch
 from torch.nn.utils.rnn import pad_sequence
 
 from scripts.beauty_conditional.pareto_cache import ranker
+from scripts.beauty_conditional.curriculum import path_loss
 from scripts.beauty_conditional.train import (
     _move, dense_target, eligible_mask, log_components, teacher_scores, unique_history, weighted_sft,
 )
@@ -21,7 +22,7 @@ from scripts.beauty_conditional.train import (
 K = 10
 DRAWS = 3
 CELLS = [("ray", "prefix_ce"), ("integrated", "prefix_ce"), ("F1", "prefix_ce")]
-STUDIES = {"prefix_ce": CELLS, "db": [(reward, "db") for reward, _ in CELLS]}
+STUDIES = {loss: [(reward, loss) for reward, _ in CELLS] for loss in ("prefix_ce", "db", "tb")}
 
 
 def discounts(like):
@@ -151,15 +152,4 @@ def losses(model, trie, batch, history, q, check=False, *, method="prefix_ce"):
     sft = weighted_sft(logits[:, 0], batch["target_token_ids"], batch["target_token_mask"],
                        logits.new_ones(len(paths)))
     # The purchase may have q=0. Only q-sampled prefixes enter the auxiliary loss.
-    lp, truth, ce = trie.transitions(logits[:, 1:], items, history, q)
-    if check:
-        torch.testing.assert_close(q.sum(1), q.new_ones(len(q)))
-        assert (q >= 0).all() and not q.masked_select(~eligible_mask(history, trie.n)).any()
-        torch.testing.assert_close(truth.sum(-1).exp(), q.gather(1, items-1), rtol=1e-9, atol=1e-14)
-    if method == "db":
-        # On the SID tree, log P_F(s'|s) should equal log F(s') - log F(s).
-        # Every sampled edge has positive flow, even for sparse targets.
-        return sft, (lp - truth).square().mean()
-    if method == "prefix_ce":
-        return sft, ce.mean()
-    raise ValueError(method)
+    return sft, path_loss(trie, logits[:, 1:], items, history, q, method, check)

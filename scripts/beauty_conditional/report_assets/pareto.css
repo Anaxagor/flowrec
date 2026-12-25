@@ -1,0 +1,72 @@
+*{box-sizing:border-box}
+body{margin:0;background:#f6f7f9;color:#162338;font:14px/1.45 -apple-system,BlinkMacSystemFont,"Segoe UI",sans-serif;font-variant-numeric:tabular-nums}
+main{max-width:1500px;margin:auto;padding:2vw}
+h1{font-size:24px;letter-spacing:-.4px}
+h2{font-size:18px;margin:0}
+button{font:inherit;color:inherit;cursor:pointer;background:none;border:0}
+small{color:#627389;font-size:12px}
+.box{background:white;border:1px solid #dce2eb;border-radius:12px;overflow:hidden}
+.spread{display:flex;align-items:center;justify-content:space-between;gap:8px}
+.tabs{background:#edf1f5;padding:3px;border-radius:8px;display:flex}
+.tab{padding:5px 10px;border-radius:6px;color:#536579}
+.tab.selected{background:white;box-shadow:0 1px 3px #1623381a;color:#162338}
+.scroll{overflow:auto}
+table{border-collapse:collapse;width:100%;text-align:left}
+th,td{font-weight:500;border-top:1px solid #edf0f4;padding:6px 12px}
+th{background:#f8f9fb;font-size:12px;color:#57677f}
+dialog{border:none;border-radius:12px;width:min(410px,95vw);padding:24px}
+dialog::backdrop{background:#16233855}
+[hidden]{display:none!important}
+#pareto{--line:#e4e9ef;--ink:#172e42;--accent:#087670;color:var(--ink);font-size:13px}
+.pbar,.pbar label,#baselineList label,.bitem,#pLegend,.entry{display:flex;align-items:center}
+.pbar{gap:15px;flex-wrap:wrap;border-bottom:1px solid var(--line);padding:14px 18px}
+.pbar select,.pbtn,#baseForm input:not([type=checkbox]){background:white;border:1px solid #d7dfe7;border-radius:7px;padding:7px 10px;color:#213951;font:inherit}
+.pbar select,.pbtn{cursor:pointer;font-size:12px}
+.pbtn:hover,.entry:hover{background:#f1f5f8}
+#saveSvg{margin-left:auto}
+.pbar label,#baselineList label{gap:6px;cursor:pointer}
+#pareto input,#baseDialog input{accent-color:#087670;margin:0;cursor:pointer}
+.pbody{display:grid;grid-template-columns:264px minmax(0,1fr)}
+.pbody aside{border-right:1px solid var(--line);padding:18px 16px 21px}
+.pbody aside .spread{gap:3px}
+.pbody aside .spread button,.bitem button{color:var(--accent);font-size:12px;padding:4px 5px}
+.pbody aside button:hover{text-decoration:underline}
+#pickers{display:grid;grid-template-columns:minmax(108px,1fr) repeat(3,34px);align-items:center;row-gap:2px;margin:8px 0}
+#pickers button{text-align:left;font-size:12px;padding:4px 0}
+#pickers button.col{text-align:center;font-size:11px;font-weight:650}
+#pickers .line{grid-column:1/-1;border-top:1px solid var(--line);margin:4px 0}
+#pickers label{display:grid;place-items:center;cursor:pointer;height:25px;border-radius:5px}
+#pickers label:hover{background:#eff4f7}
+#pickers label.later{opacity:.42}
+#pickers input{width:14px;height:14px;accent-color:var(--tone)}
+#selectionNote{display:block;font-size:11px;line-height:1.55}
+.bhead{border-top:1px solid var(--line);padding-top:12px;margin:14px 0 6px}
+.bitem{gap:5px;min-height:27px;font-size:12px;overflow-wrap:anywhere}
+.bitem button{margin-left:auto}
+.pplot{padding:20px 24px;min-width:0}
+.pplot h2{margin:0 0 3px;font-size:21px;letter-spacing:-.55px;font-weight:650}
+#pLegend{flex-wrap:wrap;gap:3px 12px;font-size:12px;margin:14px -3px 3px}
+.entry{gap:5px;border-radius:5px;padding:3px 4px;line-height:1.45;text-align:left;overflow-wrap:anywhere}
+.entry svg{flex-shrink:0}
+#canvas{position:relative}
+#plot svg{display:block;width:100%;overflow:visible}
+#plot [data-point]{cursor:crosshair;outline:none}
+#plot [data-point]:focus .halo,#plot [data-point]:hover .halo{opacity:.18}
+#pTip{position:absolute;background:#152f43;color:#fff;pointer-events:none;border-radius:8px;padding:10px 14px;max-width:min(270px,90%);font-size:12px;line-height:1.65;overflow-wrap:anywhere;box-shadow:0 3px 12px #16375022;z-index:2}
+#pTip span{color:#c3d6e0;display:block}
+#notes{font-size:12px;line-height:1.65;color:#5a6c81;margin:5px 0 14px}
+#numbers{border-top:1px solid var(--line);padding-top:12px}
+#numbers summary{font-weight:550;cursor:pointer;font-size:12px}
+#numbers table{table-layout:auto;min-width:510px;margin-top:8px}
+#numbers td,#numbers th{font-size:12px;padding:5px 7px;overflow-wrap:anywhere}
+#numbers td:first-child{width:auto}
+#baseForm{display:grid;gap:12px}
+#baseForm h3,#baseForm p{margin:0}
+#baseForm label{font-size:13px}
+#baseForm input:not([type=checkbox]){width:100%;margin-top:4px;cursor:text}
+#baseForm button[type=submit]{background:#087670;color:white;padding:10px;font-weight:600}
+#dismissBase{font-size:22px}
+@media(max-width:980px){.pbody{grid-template-columns:231px minmax(0,1fr)}.pbody aside{padding:14px 10px}.pplot{padding:15px}.pbar{gap:9px}}
+@media(max-width:765px){.pbody{display:flex;flex-direction:column}.pbody aside{border-right:none;border-top:1px solid var(--line);order:2;padding:16px}.pbar{padding:12px}.pplot{padding:14px 10px}#pickers{grid-template-columns:1fr repeat(3,16%)}.pplot h2{font-size:18px}.pbar select{max-width:49%}}
+#includeRefs{display:flex;align-items:flex-start;gap:7px;line-height:1.45;color:#43566d;font-size:12px;cursor:pointer;margin-top:8px}
+#includeRefs input{flex-shrink:0;margin-top:2px}

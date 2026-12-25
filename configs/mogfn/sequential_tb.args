@@ -1,0 +1,6 @@
+--tau=8
+--injection=output_concat
+--sequential-study=tb
+--loss=tb
+--accuracy-floor=0.95
+--metrics-only-validation

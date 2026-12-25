@@ -73,20 +73,48 @@ def epoch_rows(n, seed, epoch):
     return torch.randperm(n, generator=generator).split(BATCH)
 
 
-def select_epoch(history, metric="beam_hv"):
+CONSTRAINED_RULE = "max_feasible_hv_then_tail_then_earliest"
+
+
+def classic_cells(loss):
+    if loss is None:
+        return CELLS
+    if loss not in sequential_front.STUDIES:
+        raise ValueError(f"Unknown loss {loss}")
+    return [("F1", loss)]
+
+
+def select_epoch(history, metric="beam_hv", *, floor=None):
     if metric == "ndcg5":
         return max(history, key=lambda row: (row["ndcg5"], -row["epoch"]))
-    return max(history, key=lambda row: (row["beam_hv"], row["beam_tail_ndcg"], -row["epoch"]))
+    feasible = (r for r in history if floor is None or r["accuracy_ratio"] >= floor)
+    return max(feasible, default=None, key=lambda r: (
+        r["beam_hv"], r["beam_tail_ndcg"] if r["beam_tail_ndcg"] is not None else -1, -r["epoch"]
+    ))
 
 
-def stopping(history, initial_hv, metric="beam_hv", max_epochs=MAX_EPOCHS):
+def stopping(history, initial_hv, metric="beam_hv", max_epochs=MAX_EPOCHS, *, floor=None):
     peak, stale = initial_hv, 0
     for row in history:
-        if row[metric] > peak:
+        if (floor is None or row["accuracy_ratio"] >= floor) and row[metric] > peak:
             peak, stale = row[metric], 0
         elif row["epoch"] > MIN_EPOCHS:
             stale += 1
     return len(history) >= max_epochs or stale >= PATIENCE
+
+
+def floor_for_weight(floor, fixed):
+    return floor if fixed is None or fixed == 1 else None
+
+
+def relative_accuracy(validation, baseline):
+    # Fixed has one point. The conditional grid is ordered and ends at ω=1.
+    points = validation.get("points", [validation])
+    if len(points) > 1 and [r["omega"] for r in points] != list(GRID):
+        raise ValueError("Unexpected validation grid")
+    if baseline <= 0:
+        raise ValueError("The reference SFT NDCG@10 must be positive")
+    return [point["ndcg"] / baseline for point in points]
 
 
 @torch.inference_mode()
@@ -232,14 +260,20 @@ def train_cell(inputs, trie, collate, n, validate, path, seed, method, args, val
     print("training", path, "lambda", lam, "completed epochs", len(history), flush=True)
     pilot = getattr(args, "mlp_pilot", None)
     metric = "ndcg5" if fixed is not None or pilot or args.historical_beam or args.select_ndcg5 else "beam_hv"
-    initial = json.loads((path.parents[1] / "initial/validation-0.json").read_text())[metric]
-    while not (len(history) >= 1 if smoke else stopping(history, initial, metric, args.max_epochs)):
+    floor = floor_for_weight(args.accuracy_floor, fixed)
+    if args.accuracy_floor is not None:
+        metric = "beam_hv"
+    reference = json.loads((path.parents[1] / "initial/validation-0.json").read_text())
+    initial = reference[metric]
+    while not (len(history) >= 1 if smoke else stopping(history, initial, metric, args.max_epochs, floor=floor)):
         epoch = len(history) + 1
         shuffle_key, sampling_key = epoch_seeds(seed, epoch)
         torch.manual_seed(sampling_key)
         batches = epoch_rows(n, seed, epoch)
         if smoke:
             batches = batches[0].split(37)
+        if shutil.disk_usage(path).free < 2 * 1024**3:
+            raise RuntimeError("Less than 2 GiB free before epoch. Preserve checkpoints and resume with more space.")
         checkpoint = path / f"epoch-{epoch}.pt"
         if checkpoint.is_file():
             # The optimizer finished this epoch before validation or last.pt was committed.
@@ -284,10 +318,21 @@ def train_cell(inputs, trie, collate, n, validate, path, seed, method, args, val
         validation = json.loads(json.dumps(validate(model, path, step, checkpoint), allow_nan=False))
         history.append(dict(epoch=epoch, step=step, train_rows=seen, ndcg5=validation["ndcg5"], beam_hv=validation["beam_hv"],
                             beam_tail_ndcg=validation["tail_ndcg"], validation=validation))
+        if args.accuracy_floor is not None:
+            ratios = relative_accuracy(validation, reference["ndcg"])
+            history[-1]["accuracy_ratio"] = ratios[-1]
+            history[-1]["ratios_to_sft"] = ratios
         _save(latest, dict(payload, history=history, optimizer=opt.state_dict()))
         _write(path / "history.json", history)
-        print("validated epoch", epoch, path, "selected", select_epoch(history, metric)["epoch"], flush=True)
-    best = select_epoch(history, metric)
+        selected = select_epoch(history, metric, floor=floor)
+        print("validated epoch", epoch, path, "selected", selected and selected["epoch"], flush=True)
+    best = select_epoch(history, metric, floor=floor)
+    if best is None:
+        best_accuracy = max(row["validation"].get("points", [row["validation"]])[-1]["ndcg"] for row in history)
+        result = dict(status="no_feasible_checkpoint", meta=meta, epochs=len(history), steps=step,
+                      lambda_aux=lam, best=None, best_accuracy=best_accuracy, final=history[-1])
+        _write(path / "result.json", result)
+        return result
     source = path / f"epoch-{best['epoch']}.pt"
     if sha256_file(source) != best["validation"]["checkpoint"]:
         raise RuntimeError("Selected checkpoint differs from its evaluated weights")
@@ -324,6 +369,18 @@ def historical_validation(model, batches, grid, checkpoint, manifest):
 
 
 def check_options(args):
+    if args.num_beams < args.num_return_sequences:
+        raise ValueError("Beam width must cover the requested list length")
+    if args.loss:
+        if args.accuracy_floor is None or args.select_ndcg5 or args.historical_beam:
+            raise ValueError("Single-loss runs require --accuracy-floor and the shared validation protocol")
+        if args.sequential_study and args.sequential_study != args.loss:
+            raise ValueError("Sequential study and --loss must match")
+        if any((args.linear, args.hierarchical, args.exp_pilot, args.mlp_pilot, args.pareto_cache,
+                args.ablation, args.reward_pair)) or args.tau != 8:
+            raise ValueError("Single-loss queues support geometric and sequential studies")
+    elif args.accuracy_floor is not None or args.num_beams != 10 or args.num_return_sequences != 10 or args.sequential_study == "tb":
+        raise ValueError("Use --loss for the new protocol")
     fixed = getattr(args, "fixed_omega", None)
     pilot = getattr(args, "mlp_pilot", None)
     historical = getattr(args, "historical_beam", False)
@@ -351,7 +408,7 @@ def check_options(args):
     if (args.sequential_study or args.exp_pilot) and (
             (args.tau, args.injection, args.encoding) != (8., "output_concat", "raw") or args.select_ndcg5):
         raise ValueError("Paired studies require Output Concat Raw, tau=8 and grid HV")
-    if args.metrics_only_validation and (args.exp_pilot or args.pareto_cache or fixed is not None or historical):
+    if args.metrics_only_validation and (args.exp_pilot or args.pareto_cache or (fixed is not None and not args.loss) or historical):
         raise ValueError("Metrics-only validation applies to conditional Beam-10 sweeps without a paired audit")
     args.max_epochs = 40 if args.exp_pilot else MAX_EPOCHS
 
@@ -371,7 +428,7 @@ def run(args):
         paired_audit.verify_validation(args.root / "inputs/beauty/validation.parquet")
         tune, audit = paired_audit.split_index(len(raw.dataset))
         rows = tune.tolist()
-    size = 8 if args.smoke else len(rows)
+    size = (256 if args.loss else 8) if args.smoke else len(rows)
     val = DataLoader(raw.dataset, sampler=rows[:size], collate_fn=raw.collate_fn,
                      batch_size=512, num_workers=0)
     pop = pd.read_parquet(args.root / "inputs/beauty/item_features.parquet").set_index("item_id").pop_train
@@ -380,7 +437,7 @@ def run(args):
     study = getattr(args, "sequential_study", False)
     if study is True:
         study = "prefix_ce"
-    cells = sequential_front.STUDIES[study] if study else CELLS
+    cells = sequential_front.STUDIES[study] if study else classic_cells(args.loss)
     if getattr(args, "linear", False):
         if study or args.tau != 8:
             raise ValueError("Linear requires curriculum and tau=8")
@@ -484,6 +541,13 @@ def run(args):
         for name in ("sequential_front.py", "pareto_cache.py", "pareto_ranks.cpp"):
             file = Path(__file__).with_name(name).resolve()
             config["source"][str(file.relative_to(Path.cwd()))] = sha256_file(file)
+    if args.loss:
+        config.update(loss=args.loss, accuracy_floor=args.accuracy_floor,
+                      beam_width=args.num_beams, num_return_sequences=args.num_return_sequences,
+                      test_beam_width=20, test_num_return_sequences=20,
+                      generation_exclude_seen_items=True, monitor=MONITOR, selection_rule=CONSTRAINED_RULE)
+        for name in ("flowrec/models/sid_beam.py", "scripts/beauty_conditional/pareto_test.py"):
+            config["source"][name] = sha256_file(name)
     if (out / "config.json").exists():
         if json.loads((out / "config.json").read_text()) != config:
             raise RuntimeError("Refusing to mix different training configurations")
@@ -500,11 +564,22 @@ def run(args):
             _write(directory / f"validation-{step}.json", result)
             print("Beam-5 validation", step, result["ndcg5"], flush=True)
             return result
+        if args.loss and not (step and config["conditional"]):
+            from scripts.beauty_conditional.evaluate import Evaluator
+            ev = Evaluator(inputs, model, val, f"step-{step}", "validation", checkpoint,
+                           directory, 42, num_beams=args.num_beams, num_return_sequences=args.num_return_sequences)
+            result = ev.point("beam", metrics_only=args.metrics_only_validation)
+            if result["users"] != size:
+                raise RuntimeError("Incomplete validation")
+            result["beam_hv"] = result["ndcg"] * result["novelty"]
+            _write(directory / f"validation-{step}.json", result)
+            return result
         if step and config["conditional"]:
             rows = evaluate_grid(inputs, model, val, run=f"step-{step}", split="validation",
                                  checkpoint=checkpoint, output_dir=directory, omegas=GRID,
                                  decoders=("beam",), normalized=True,
-                                 metrics_only=args.metrics_only_validation)
+                                 metrics_only=args.metrics_only_validation, num_beams=args.num_beams,
+                                 num_return_sequences=args.num_return_sequences)
             hv, tail = selection(rows)
             assert all(row["users"] == size for row in rows)
             assert [r["omega"] for r in rows] == list(GRID)
@@ -552,7 +627,10 @@ def run(args):
             if (meta["seed"], meta["reward"], meta["method"], meta["config"]) != (
                     seed, reward, method, sha256_file(out / "config.json")):
                 raise RuntimeError(f"Result does not belong to this training run: {path}")
-            if sha256_file(path / "best.pt") != record["best"]["validation"]["checkpoint"]:
+            if record.get("status") == "no_feasible_checkpoint":
+                if record["best"] is not None or (path / "best.pt").exists():
+                    raise RuntimeError("Unexpected checkpoint on infeasible run")
+            elif sha256_file(path / "best.pt") != record["best"]["validation"]["checkpoint"]:
                 raise RuntimeError("Broken best checkpoint")
             finished.append(record)
             _write(out / "summary.json", finished)
@@ -571,6 +649,10 @@ def parse_args(argv=None):
     p.add_argument("--encoding", choices=ENCODINGS, default="raw")
     p.add_argument("--output", type=Path, required=True)
     p.add_argument("--device", default="cuda")
+    p.add_argument("--loss", choices=tuple(sequential_front.STUDIES))
+    p.add_argument("--accuracy-floor", type=float, choices=(.95, .98))
+    p.add_argument("--num-beams", type=int, default=10)
+    p.add_argument("--num-return-sequences", type=int, choices=(10, 20), default=10)
     mode.add_argument("--linear", action="store_true", help="Linear curriculum ablation at tau=8")
     mode.add_argument("--fixed-omega", type=float, help="Train unconditioned TIGER with a fixed geometric reward weight")
     mode.add_argument("--mlp-pilot", choices=("control", "detach"))

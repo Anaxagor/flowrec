@@ -34,7 +34,7 @@ def test_integral_matches_brute_ray_breakpoints_and_ties():
         assert actual.count_nonzero() == 10
 
 
-@pytest.mark.parametrize("method", ["db", "prefix_ce"])
+@pytest.mark.parametrize("method", ["db", "prefix_ce", "tb"])
 def test_sparse_loss_allows_zero_purchase_and_keeps_repeated_paths(method):
     model, inputs, trie, batch = setup_toy()
     model = RTConditionalTiger(model.base, injection="output_concat", encoding="raw").eval()

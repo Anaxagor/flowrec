@@ -1,3 +1,5 @@
 --tau=8
 --fixed-omega=0.5
---historical-beam
+--loss=prefix_ce
+--accuracy-floor=0.95
+--metrics-only-validation

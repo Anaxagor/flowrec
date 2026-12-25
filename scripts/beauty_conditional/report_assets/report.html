@@ -1,0 +1,49 @@
+<!doctype html>
+<html lang="ru"><head>
+<meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
+<title>Beauty 2014 · FlowRec</title>
+<style>/*STYLE*/</style></head>
+<body><main><h1>FlowRec · Beauty 2014</h1>
+<section class="box" id="pareto">
+ <div class="pbar">
+  <div class="tabs" id="splits"><button class="tab selected" data-split="validation">Валидация</button><button class="tab" data-split="test">Тест</button></div>
+  <div id="axis" class="tabs" role="group" aria-label="Ось X"><button class="tab selected" data-axis="coverage" aria-pressed="true">Coverage@10</button><button class="tab" data-axis="novelty" aria-pressed="false">Novelty@10</button></div>
+  <select id="seedMode" aria-label="Сиды"><option value="mean">Среднее · 3 сида</option><option value="42">Сид 42</option><option value="43">Сид 43</option><option value="44">Сид 44</option></select>
+  <label><input id="showW" type="checkbox" checked>Подписи ω</label>
+  <label><input id="showFront" type="checkbox" checked>Фронт</label>
+  <button id="saveSvg" class="pbtn">SVG ↓</button>
+ </div>
+ <div class="pbody">
+  <aside>
+   <div class="spread"><strong>Постановки</strong><div><button id="pickAll">Все</button><button id="pickNone">Сбросить</button></div></div>
+   <div id="pickers"></div>
+   <small id="selectionNote"></small>
+   <div class="spread bhead"><strong>Бейзлайны</strong><button id="addBase">+ Добавить</button></div>
+   <div id="baselineList"></div>
+   <label id="includeRefs" hidden><input type="checkbox" id="refFront"> Включить ориентиры в общий фронт</label>
+  </aside>
+  <div class="pplot">
+   <div class="spread"><div><h2 id="pTitle"></h2><small id="pSubtitle"></small></div><button class="pbtn" id="unzoom" hidden>Все кривые</button></div>
+   <div id="pLegend"></div>
+   <div id="canvas"><div id="plot"></div><div id="pTip" hidden></div></div>
+   <div id="notes"></div>
+   <details id="numbers"><summary>Значения точек</summary><div class="scroll"><table><thead id="pHead"></thead><tbody id="pRows"></tbody></table></div></details>
+  </div>
+ </div>
+</section>
+<dialog id="baseDialog"><form id="baseForm">
+ <div class="spread"><h3>Добавить бейзлайн</h3><button type="button" aria-label="Закрыть" id="dismissBase">×</button></div>
+ <p id="baseProtocol"></p>
+ <label>Название<input name="title" placeholder="Например, FlowRec · SASRec" maxlength="40" required></label>
+ <label>NDCG@10<input name="ndcg" type="number" min="0" max="1" step="any" required></label>
+ <label>Novelty@10<input name="novelty" type="number" min="0" max="1" step="any"></label>
+ <label id="baseCoverage">Coverage@10, %<input name="coverage" type="number" min="0" max="100" step="any"></label>
+ <label><input type="checkbox" required> Подтверждаю тот же сплит и исключение истории. Для SID использована нормировка по валидным продолжениям и указанная ширина луча.</label>
+ <small>Точка останется в этом браузере с пометкой «вручную».</small>
+ <button class="pbtn" type="submit">Добавить на график</button>
+</form></dialog>
+</main><script>
+const colors=['#137f7a','#4268bc','#9563ae']
+const arms=[...[0,.25,.5,.75,1].map(w=>['fixed_'+w,'Fixed ω = '+w]),['output_concat','Output Concat'],['decoder_additive','Decoder Additive'],['decoder_film','Decoder FiLM'],['output_film','Output FiLM'],['classic','Classic'],['ray','Ray'],['integrated','Integrated']]
+const report=/*DATA*/
+</script><script>/*CHART*/</script></body></html>

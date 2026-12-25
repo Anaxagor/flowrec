@@ -117,7 +117,7 @@ class Tree:
         valid = self.norm(edge, torch.ones_like(active))
         if check is not None:
             hist = c.unique_history(b)
-            lp = trie.transitions(native, ids, hist)[0].sum(-1)
+            lp = trie.transitions(native, ids, hist, strict=False)[0].sum(-1)
             allowed = ~(ids[:, :, None] == hist[:, None, :]).any(-1)
             torch.testing.assert_close(
                 train.gather(1, ids - 1)[allowed], lp[allowed].to(train.dtype), rtol=3e-5, atol=8e-5

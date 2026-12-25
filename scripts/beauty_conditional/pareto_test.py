@@ -13,7 +13,7 @@ from torch.utils.data import DataLoader
 
 from flowrec.evaluation.topk_recommendations import TopKRecommendationWriter, sha256_file
 from scripts.beauty_conditional import classic_full
-from scripts.beauty_conditional.evaluate import hypervolume
+from scripts.beauty_conditional.evaluate import SIDTrie, decode, hypervolume
 from scripts.beauty_conditional.inputs import require
 from scripts.beauty_conditional.omega_heads import MultiHeadTiger
 from scripts.beauty_conditional.rt_model import RTConditionalTiger
@@ -27,6 +27,11 @@ def read(path):
 
 
 def classic_selector(cfg):
+    if cfg["selection_rule"] == classic_full.CONSTRAINED_RULE:
+        require(cfg["monitor"] == classic_full.MONITOR and cfg["accuracy_floor"] in (.95, .98),
+                "Invalid constrained HV selector")
+        floor = classic_full.floor_for_weight(cfg["accuracy_floor"], cfg.get("fixed_omega"))
+        return lambda history: classic_full.select_epoch(history, floor=floor)
     # Respect the criterion recorded at training time for previous NDCG runs.
     if cfg["monitor"] == "val/mean_ndcg@5" and cfg["selection_rule"] == "max_mean_ndcg5_then_earliest":
         return lambda history: max(history, key=lambda row: (row["ndcg5"], -row["epoch"]))
@@ -55,6 +60,9 @@ def inference_sources(cfg):
         "scripts/beauty_conditional/inputs.py",
         "scripts/mor_amazon/inputs.py",
     ]
+    if cfg.get("loss"):
+        names.extend(["scripts/beauty_conditional/evaluate.py", "flowrec/models/sid_beam.py",
+                      "scripts/beauty_conditional/pareto_test.py"])
     if cfg["conditional"]:
         names.append("scripts/beauty_conditional/rt_model.py")
     root = Path(__file__).resolve().parents[2]
@@ -85,6 +93,21 @@ def planned_runs(base, bundle, training=None):
         cfg = read(config)
         config_digest = sha256_file(config)
         historical = cfg.get("historical_beam", False)
+        loss_key = cfg.get("loss")
+        if loss_key:
+            require(not historical and cfg["selection_rule"] == classic_full.CONSTRAINED_RULE
+                    and cfg["generation_exclude_seen_items"] and cfg["exclude_history"]
+                    and cfg["beam_width"] >= cfg["num_return_sequences"] >= 10
+                    and cfg["test_beam_width"] == cfg["test_num_return_sequences"] == 20,
+                    f"Inconsistent single-loss protocol in {config}")
+            require(all(cell[1] == loss_key for cell in cfg["cells"]), "Mixed losses in one queue")
+            reference = read(directory / "initial/validation-0.json")
+            require(reference["input_manifest_sha256"] == bundle and reference["split"] == "validation"
+                    and reference["num_beams"] == cfg["beam_width"]
+                    and reference["num_return_sequences"] == cfg["num_return_sequences"]
+                    and reference["beam_normalization"] == "eligible_children"
+                    and reference["users"] == cfg["validation_rows"]
+                    and reference["checkpoint"] == "SFT-" + bundle, "Mismatched SFT reference")
         if historical:
             require(
                 training and cfg["test_beam_width"] == 20 and not cfg["generation_exclude_seen_items"],
@@ -138,7 +161,7 @@ def planned_runs(base, bundle, training=None):
                     f"Unexpected fixed architecture in {config}",
                 )
                 require(
-                    cfg["cells"] == [list(cell) for cell in classic_full.CELLS],
+                    cfg["cells"] == [list(cell) for cell in classic_full.classic_cells(loss_key)],
                     f"Unexpected fixed training cells in {config}",
                 )
                 require(
@@ -218,7 +241,7 @@ def planned_runs(base, bundle, training=None):
                     )
                 else:
                     expected = (
-                        [["F1", "prefix_ce"]] if pilot else [list(cell) for cell in classic_full.CELLS]
+                        [["F1", "prefix_ce"]] if pilot else [list(cell) for cell in classic_full.classic_cells(loss_key)]
                     )
                     require(cfg["cells"] == expected, f"Unexpected classic training cells in {config}")
             require(cfg["improvement"] == 0, f"Wrong improvement threshold in {config}")
@@ -236,7 +259,7 @@ def planned_runs(base, bundle, training=None):
             f"Expected a full Beauty TIGER run in {config}",
         )
         require(
-            cfg["normalization"] == "eligible_children" and cfg["beam_width"] == (5 if historical else 10),
+            cfg["normalization"] == "eligible_children" and (loss_key or cfg["beam_width"] == (5 if historical else 10)),
             f"Unexpected decoding protocol in {config}",
         )
         require(
@@ -258,10 +281,25 @@ def planned_runs(base, bundle, training=None):
                     f"Run identity mismatch in {d}",
                 )
                 require(meta["config"] == config_digest, f"Training config checksum mismatch in {d}")
+                history = read(d / "history.json")
+                if loss_key:
+                    for epoch in history:
+                        val = epoch["validation"]
+                        ratios = classic_full.relative_accuracy(val, reference["ndcg"])
+                        require(epoch["accuracy_ratio"] == ratios[-1] and epoch["ratios_to_sft"] == ratios,
+                                f"Incorrect SFT reference ratios in {d}")
+                        pts = val.get("points", [val])
+                        hv = hypervolume([(r["ndcg"], r["novelty"]) for r in pts])
+                        require(epoch["beam_hv"] == hv and val["beam_hv"] == hv, "Validation HV mismatch")
                 require(
-                    best == select(read(d / "history.json")),
+                    best == select(history),
                     f"Best epoch does not match the validation criterion in {d}",
                 )
+                if best is None:
+                    require(result.get("status") == "no_feasible_checkpoint" and not (d / "best.pt").exists(),
+                            f"Inconsistent infeasible result in {d}")
+                    print("no_feasible_checkpoint", d)
+                    continue
                 checkpoint = d / "best.pt"
                 digest = sha256_file(checkpoint)
                 val = best["validation"]
@@ -285,6 +323,11 @@ def planned_runs(base, bundle, training=None):
                     )
                     points = points + interp["points"]
                 for p in points:
+                    if loss_key:
+                        require(p["num_beams"] == cfg["beam_width"] and p["users"] == cfg["validation_rows"]
+                                and p["num_return_sequences"] == cfg["num_return_sequences"]
+                                and p["history_policy"] == "exclude_observed_history",
+                                "Mismatched selection decoder")
                     if historical:
                         require(
                             p["num_beams"] == 5 and not p["exclude_seen_items"],
@@ -326,6 +369,9 @@ def planned_runs(base, bundle, training=None):
                 )
                 if training:
                     info["inference_sha256"] = sources
+                    if loss_key:
+                        info.update(num_beams=cfg["test_beam_width"], num_return_sequences=cfg["test_num_return_sequences"],
+                                    accuracy_floor=cfg["accuracy_floor"], decoder="eligible_trie")
                     if "ablation" in cfg:
                         require(
                             historical and cfg["ablation"] in classic_full.ABLATIONS,
@@ -404,10 +450,10 @@ class TestMetrics:
         self.pop = np.r_[0.0, f.pop_train.to_numpy()]
         self.tail = np.r_[False, f["tail"].to_numpy()][self.target]
 
-    def read_top(self, path, width=10):
+    def read_top(self, path, width=10, *, exclude_seen=False):
         rec = pd.read_parquet(path, columns=["user_id", "rank", "item_id", "in_history"])
         require(len(rec) == width * len(self.users), "Incomplete test recommendations")
-        if width == 10:
+        if width == 10 or exclude_seen:
             require(not rec.in_history.any(), "Unexpected seen items in top 10")
         wide = rec.pivot(index="user_id", columns="rank", values="item_id")
         require(
@@ -448,13 +494,51 @@ class TestMetrics:
         return scores
 
 
+def fixed_fronts(rows):
+    """Combine five independently trained specialists, never average their singleton areas."""
+    groups = {}
+    fields = ("seed", "method", "input_manifest_sha256", "sampler", "reward", "tau",
+              "num_beams", "num_return_sequences", "exclude_seen_items", "beam_normalization", "accuracy_floor")
+    for row in rows:
+        key = tuple(row.get(field) for field in fields)
+        groups.setdefault(key, []).append(row)
+    result = []
+    for key, group in groups.items():
+        group.sort(key=lambda r: r["fixed_omega"])
+        require([r["fixed_omega"] for r in group] == list(classic_full.GRID),
+                f"Incomplete or duplicate Fixed weights: {key}")
+        result.append(dict(zip(fields, key), run="fixed", runs=[r["run"] for r in group],
+                           checkpoints=[r["checkpoint_sha256"] for r in group],
+                           grid_hv=hypervolume([(r["ndcg10"], r["novelty10"]) for r in group])))
+    return result
+
+
+@torch.inference_mode()
+def generate_top(model, batch, trie, tokens, info):
+    if info.get("decoder") == "eligible_trie":
+        options = dict(decoder="beam", num_beams=info["num_beams"],
+                       num_return_sequences=info["num_return_sequences"])
+        if info["selection_grid"] == [None]:
+            items, _ = decode(model, batch, trie, **options)
+        else:
+            items, _ = model.decode(batch, trie, **options)
+        return tokens[items - 1]
+    return model.generate(batch, num_beams=info["num_beams"],
+                          num_return_sequences=info["num_return_sequences"],
+                          constrain_valid_sequences=True, exclude_seen_items=info["exclude_seen_items"])
+
+
 @torch.inference_mode()
 def evaluate(args):
     base = args.base.resolve()
     root = args.root or base / "results"
     data = root / "inputs/beauty"
     inputs = load_inputs("beauty", "tiger", root)
-    runs = list(planned_runs(base, inputs.manifest_sha256, args.training))
+    training = args.training or [None]
+    runs = [r for directory in training for r in planned_runs(base, inputs.manifest_sha256, directory)]
+    require(len({r[0] for r in runs}) == len(runs), "Repeated training directory")
+    trie = SIDTrie(inputs.tokens, args.device)
+    tokens = inputs.tokens.to(args.device)
     count = sum(len(r[-1]) for r in runs)
     print("verified", len(runs), "checkpoints,", count, "points")
     shared = dict(
@@ -511,19 +595,13 @@ def evaluate(args):
                 try:
                     for batch in batches:
                         b = batch if omega is None else dict(batch, omega=omega)
-                        generated = model.generate(
-                            b,
-                            num_beams=info["num_beams"],
-                            num_return_sequences=info["num_return_sequences"],
-                            constrain_valid_sequences=True,
-                            exclude_seen_items=info["exclude_seen_items"],
-                        )
+                        generated = generate_top(model, b, trie, tokens, info)
                         writer.observe(b, generated)
                     digest = writer.finalize()["rec_sha256"]
                 except BaseException:
                     writer.abort()
                     raise
-            top = evaluator.read_top(out, info["num_return_sequences"])
+            top = evaluator.read_top(out, info["num_return_sequences"], exclude_seen=info["exclude_seen_items"])
             row = dict(provenance, **evaluator.score(top), tag=tag, rec_sha256=digest)
             _write(directory / "point.json", row)
             results.append(row)
@@ -532,7 +610,7 @@ def evaluate(args):
                 f"{len(results)}/{count} {tag} ndcg={row['ndcg10']:.6f} cov={row['coverage10']:.5f} "
                 f"nov={row['novelty10']:.6f} hv={row['hv']:.6f} {time.monotonic()-start:.2f}s"
             )
-        if args.training:
+        if args.training and "fixed_omega" not in info:
             rows = results[-len(points) :]
             require(
                 [r["omega"] for r in rows] == info["selection_grid"], "Test grid differs from validation"
@@ -556,6 +634,21 @@ def evaluate(args):
     require(
         len(results) == count == len({row["tag"] for row in results}), "Missing or duplicate test points"
     )
+    fixed = [row for row in results if "fixed_omega" in row]
+    if fixed:
+        # Fixed ω=1 may have no eligible epoch. Never score a partial grid.
+        unavailable = set()
+        for directory in training:
+            cfg = read(base / directory / "config.json")
+            if cfg.get("loss") and cfg.get("fixed_omega") == 1:
+                for seed in cfg["seeds"]:
+                    cell = base / directory / f"seed-{seed}" / f"F1_{cfg['loss']}"
+                    if read(cell / "result.json").get("status") == "no_feasible_checkpoint":
+                        unavailable.add((seed, cfg["loss"]))
+        if unavailable:
+            print("No complete Fixed grid for", sorted(unavailable))
+        fronts.extend(fixed_fronts([r for r in fixed if (r["seed"], r["method"]) not in unavailable]))
+        _write(args.recommendations_output / "grid_hv.json", fronts)
     print("Complete", len(results))
 
 
@@ -564,7 +657,7 @@ if __name__ == "__main__":
     p.add_argument("--base", required=True, type=Path)
     p.add_argument("--root", type=Path, help="Prepared dataset root. Defaults to BASE/results")
     p.add_argument(
-        "--training", help="Single classic training directory under --base (default: legacy suite)"
+        "--training", action="append", help="Directory under --base. Repeat for all five Fixed weights."
     )
     p.add_argument("--recommendations-output", required=True, type=Path)
     p.add_argument("--batch-size", type=int, default=1536)

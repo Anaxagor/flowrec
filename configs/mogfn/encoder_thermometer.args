@@ -1,3 +1,6 @@
 --tau=8
 --injection=encoder_token
 --encoding=thermometer
+--loss=prefix_ce
+--accuracy-floor=0.95
+--metrics-only-validation

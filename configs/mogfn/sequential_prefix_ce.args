@@ -1,3 +1,6 @@
 --tau=8
 --injection=output_concat
 --sequential-study=prefix_ce
+--loss=prefix_ce
+--accuracy-floor=0.95
+--metrics-only-validation

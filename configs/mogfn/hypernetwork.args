@@ -1,4 +1,6 @@
 --tau=8
 --injection=hypernetwork
 --encoding=raw
---historical-beam
+--loss=prefix_ce
+--accuracy-floor=0.95
+--metrics-only-validation

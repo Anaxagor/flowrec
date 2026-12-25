@@ -103,7 +103,7 @@ def rt21_proposal(model, encoded, trie, batch, history, method, teacher_top=None
 
 def valid_logp(base, encoded, trie, history, items):
     logits = base.candidate_token_logits(encoded, candidate_token_ids=trie.tokens[items])
-    token_lp, _, _ = trie.transitions(logits, items, history)
+    token_lp, _, _ = trie.transitions(logits, items, history, strict=torch.is_grad_enabled())
     return token_lp.sum(-1)
 
 

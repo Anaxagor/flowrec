@@ -87,7 +87,7 @@ def classic_cells(loss):
         return CELLS
     if loss == "sft":
         return [(None, loss)]
-    if loss != "subtb" and loss not in sequential_front.STUDIES:
+    if loss not in sequential_front.STUDIES:
         raise ValueError(f"Unknown loss {loss}")
     return [("F1", loss)]
 
@@ -464,7 +464,7 @@ def check_options(args):
         if any((args.linear, args.hierarchical, args.exp_pilot, args.mlp_pilot, args.pareto_cache,
                 args.ablation, args.reward_pair)) or args.tau != 8:
             raise ValueError("Single-loss queues support geometric and sequential studies")
-    elif args.accuracy_floor is not None or args.num_beams != 10 or args.num_return_sequences != 10 or args.sequential_study == "tb":
+    elif args.accuracy_floor is not None or args.num_beams != 10 or args.num_return_sequences != 10 or args.sequential_study in ("tb", "subtb"):
         raise ValueError("Use --loss for the new protocol")
     fixed = getattr(args, "fixed_omega", None)
     pilot = getattr(args, "mlp_pilot", None)
@@ -769,7 +769,7 @@ def parse_args(argv=None):
     p.add_argument("--encoding", choices=ENCODINGS, default="raw")
     p.add_argument("--output", type=Path, required=True)
     p.add_argument("--device", default="cuda")
-    p.add_argument("--loss", choices=(*sequential_front.STUDIES, "subtb", "sft"))
+    p.add_argument("--loss", choices=(*sequential_front.STUDIES, "sft"))
     p.add_argument("--section5", action="store_true")
     p.add_argument("--test-beams", type=int, default=20)
     p.add_argument("--reward-cache", type=Path)

@@ -48,7 +48,7 @@ to avoid running SASRec for the proposal. This adds a second FP32 matrix.
 Smoke caches cover 64 rows. A full run checks the row count, catalog order,
 training split, teacher and transformation before opening a memory map.
 
-To reproduce the selection and decoding protocol of the 312 trainings use the
+To reproduce the selection and decoding protocol of the Beauty comparisons use the
 single-loss CLI. These settings specify the experiment design. Old checkpoints
 keep their original code hashes and must use the matching code to resume.
 
@@ -127,10 +127,10 @@ python -m scripts.beauty_conditional.pareto_test --base "$ROOT" --root "$ROOT" \
 
 The single-loss smoke check uses seed 42, 64 training examples and 256
 validation histories for one epoch. The full Output Concat example uses Prefix CE
-on seeds 42, 43 and 44. Override the recipe with `--loss=db` or `--loss=tb`.
+on seeds 42, 43 and 44. Override the recipe with `--loss=db`, `--loss=tb` or `--loss=subtb`.
 For target sampling, use the matching `sequential_<loss>.args` recipe.
 
-## Reproduce the 108-run comparison
+## Reproduce the original 108 runs or the matching SubTB grid
 
 Each queue covers 12 settings on the same three seeds. Choose one loss per GPU.
 The following command **only prints** the training and test commands.
@@ -141,7 +141,10 @@ python -m scripts.beauty_conditional.queue_args prefix_ce \
     --root "$ROOT" --output "$OUT" --test-after-training
 ```
 
-Append `--execute` to run. Use `db` and `tb` for the other two queues.
+Append `--execute` to run. Use `db` and `tb` for the other two original queues.
+Use `subtb` for the same 36-run design with uniform segment weights.
+For just the nine target-sampling trainings (three rewards × three seeds), use
+`@configs/mogfn/sequential_subtb.args` with `classic_full` instead of the full queue.
 Each loss has a separate lock and a saved plan in `$OUT/<loss>/queue.json`.
 Use separate devices when running concurrently. Reuse an output directory
 only for the identical plan, inputs and source revision.
@@ -162,6 +165,28 @@ TB minimizes the mean squared difference between the summed forward log probabil
 and `log q(i)`. The normalizer is exact, including items outside the sampled paths.
 DB matches log probabilities per step. Prefix CE matches the full child distribution
 at visited prefixes. A forbidden SID or a sampled path with zero target mass fails training.
+
+### Reproduce the SubTB extension
+
+The full grid comprises 33 settings × 3 seeds. Four settings were already
+available (Output Concat raw, its detach variant, Decoder FiLM raw and
+Decoder Token raw). The remaining 29 settings account for the 87 new runs.
+To reproduce the entire grid from scratch, combine the 36-run queue above
+with the 21 Section 5 variants below. Each variant uses three seeds.
+
+Start with the single-loss CLI above, using `--loss subtb --section5`, a
+unique output directory per variant and `--metrics-only-validation`.
+Use Output Concat raw unless a row specifies a different injection or encoding.
+Apply one row at a time, keeping the other defaults unchanged.
+
+| Variants | Change from Output Concat raw |
+| ---: | --- |
+| 2 | `--path-sampler policy` or `curriculum_three` |
+| 4 | `--omega-distribution endpoints`, `dir_05_05`, `dir_2_2` or `dir_5_1` |
+| 1 | `--detach-conditioner` |
+| 4 | `--rho` set to 0.1, 0.25, 0.5 or 2 |
+| 4 | `--encoding thermometer` with `--injection` set to `decoder_film`, `output_film`, `decoder_additive` or `output_concat` |
+| 6 | `--injection hypernetwork`, `encoder_token` or `decoder_token`, each with `--encoding raw` and `--encoding thermometer` |
 
 ### Selection and test
 

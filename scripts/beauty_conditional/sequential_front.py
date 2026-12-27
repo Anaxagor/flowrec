@@ -22,7 +22,7 @@ from scripts.beauty_conditional.train import (
 K = 10
 DRAWS = 3
 CELLS = [("ray", "prefix_ce"), ("integrated", "prefix_ce"), ("F1", "prefix_ce")]
-STUDIES = {loss: [(reward, loss) for reward, _ in CELLS] for loss in ("prefix_ce", "db", "tb")}
+STUDIES = {loss: [(reward, loss) for reward, _ in CELLS] for loss in ("prefix_ce", "db", "tb", "subtb")}
 
 
 def discounts(like):

@@ -1,4 +1,4 @@
-"""Small exact checks for the three-loss Beauty experiment."""
+"""Small exact checks for the Beauty loss comparison."""
 import math
 
 import pytest
@@ -27,7 +27,7 @@ def test_blocked_sid_never_aliases_first_sibling():
     assert empty.sum(-1).isneginf().all()
 
 
-@pytest.mark.parametrize("method", ["tb", "db", "prefix_ce"])
+@pytest.mark.parametrize("method", ["tb", "db", "prefix_ce", "subtb"])
 def test_known_normalizer_exact_policy(method):
     # Eligible masses are 5,1,4. The path to item 3 has factors .5 and .2.
     logits = torch.zeros(1, 3, 2, 5, dtype=torch.double)
@@ -73,7 +73,7 @@ def test_select_constrained_hv_and_no_feasible():
     assert fit.stopping([dict(history[0], epoch=i, beam_hv=i) for i in range(1,16)], 0, floor=.95)
 
 
-@pytest.mark.parametrize("loss", ["prefix_ce","db","tb"])
+@pytest.mark.parametrize("loss", ["prefix_ce", "db", "tb", "subtb"])
 def test_one_queue_per_loss(loss):
     args = fit.parse_args(["--output=.", "--root=.", "--loss", loss, "--accuracy-floor=.95"])
     fit.check_options(args)
@@ -181,7 +181,7 @@ def test_each_launcher_matches_36_planned_cells(tmp_path):
                      "output_concat", "decoder_additive", "decoder_film", "output_film",
                      "classic", "ray", "integrated")
     expected = [(arm, seed) for arm in expected_arms for seed in (42, 43, 44)]
-    for loss in ["prefix_ce", "db", "tb"]:
+    for loss in ["prefix_ce", "db", "tb", "subtb"]:
         cases = []
         for cmd in commands(loss, .95, 10, 10, inputs=tmp_path, output=tmp_path / "out"):
             args = fit.parse_args(cmd)

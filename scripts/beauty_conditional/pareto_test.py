@@ -11,6 +11,7 @@ import pandas as pd
 import torch
 from torch.utils.data import DataLoader
 
+from flowrec.evaluation.mogfn_metrics import CatalogMetrics
 from flowrec.evaluation.topk_recommendations import TopKRecommendationWriter, sha256_file
 from scripts.beauty_conditional import classic_full
 from scripts.beauty_conditional.evaluate import SIDTrie, decode, hypervolume
@@ -66,6 +67,9 @@ def inference_sources(cfg):
     if cfg["conditional"]:
         names.append("scripts/beauty_conditional/rt_model.py")
     root = Path(__file__).resolve().parents[2]
+    if cfg.get("protocol_version") == "mogfn-eligible-v2":
+        names += ["flowrec/evaluation/sid_decoding.py", "flowrec/evaluation/pareto.py",
+                  "flowrec/evaluation/mogfn_metrics.py", "flowrec/ft_methods/mogfn/conditioning.py"]
     actual = {name: sha256_file(root / name) for name in names}
     for name, digest in actual.items():
         if cfg.get("source", {}).get(name) != digest:
@@ -98,7 +102,7 @@ def planned_runs(base, bundle, training=None):
             require(not historical and cfg["selection_rule"] == classic_full.CONSTRAINED_RULE
                     and cfg["generation_exclude_seen_items"] and cfg["exclude_history"]
                     and cfg["beam_width"] >= cfg["num_return_sequences"] >= 10
-                    and cfg["test_beam_width"] == cfg["test_num_return_sequences"] == 20,
+                    and cfg["test_beam_width"] >= cfg["test_num_return_sequences"] == 20,
                     f"Inconsistent single-loss protocol in {config}")
             require(all(cell[1] == loss_key for cell in cfg["cells"]), "Mixed losses in one queue")
             reference = read(directory / "initial/validation-0.json")
@@ -138,7 +142,13 @@ def planned_runs(base, bundle, training=None):
                     cfg["sampler"] == "sasrec_curriculum" and cfg["reward"] == "(S^w V^(1-w))^8",
                     f"Unexpected pilot reward or sampler in {config}",
                 )
-            if ranked:
+            sft_only = loss_key == "sft"
+            if sft_only:
+                require(not cfg["conditional"] and not cfg["architecture"] and fixed is None
+                        and cfg["objective"] == "SFT" and cfg["cells"] == [[None, "sft"]]
+                        and cfg["sampler"] == "gold" and cfg["num_negative_samples"] == 0
+                        and cfg["reward"] is None and cfg["rho"] is None, "Invalid SFT control")
+            elif ranked:
                 require(
                     fixed is None and not cfg["conditional"] and not historical,
                     f"Rank rewards require unconditional Beam-10 training in {config}",
@@ -171,9 +181,24 @@ def planned_runs(base, bundle, training=None):
             else:
                 require(cfg["conditional"], f"Expected a conditional model in {config}")
             require(
-                cfg["group_size"] == 4 and cfg["include_positive"], f"Unexpected training group in {config}"
+                cfg["group_size"] == (1 if sft_only else 1 + cfg["auxiliary_draws"] if cfg.get("sampler") in ("policy", "target") else 4) and cfg["include_positive"], f"Unexpected training group in {config}"
             )
-            if cfg["sampler"] == "target_iid":
+            if sft_only:
+                require(not cfg.get("section5") and cfg["calibration_batches"] == 0, "SFT with auxiliary")
+            elif cfg.get("section5"):
+                iid = cfg["sampler"] in ("policy", "target")
+                gold = cfg["include_positive_in_auxiliary"]
+                require(loss_key and cfg["conditional"] and cfg["tau"] == 8
+                        and cfg["cells"] == [["F1", loss_key]]
+                        and cfg["reward"] == "(S^w V^(1-w))^8"
+                        and (cfg["auxiliary_draws"] > 0 if iid else cfg["auxiliary_draws"] == (4 if gold else 3))
+                        and cfg["gold_role"] == ("sft_and_aux" if gold else "sft_only")
+                        and cfg["replacement"] == iid
+                        and ((cfg["sampler"] == "policy" and not gold and 0 <= cfg["exploration_epsilon"] <= 1)
+                             or (cfg["sampler"] == "target" and not gold and cfg["exploration_epsilon"] is None)
+                             or (cfg["sampler"] == "sasrec_curriculum" and cfg["curriculum_steps"] == 650)),
+                        f"Unexpected section 5 protocol in {config}")
+            elif cfg["sampler"] == "target_iid":
                 require(
                     cfg["replacement"] and cfg["auxiliary_draws"] == 3 and cfg["gold_role"] == "sft_only",
                     f"Unexpected auxiliary path sampling in {config}",
@@ -251,7 +276,7 @@ def planned_runs(base, bundle, training=None):
             )
             require(
                 cfg["omega_validation"]
-                == ([None] if fixed is not None or ranked else list(classic_full.GRID)),
+                == ([None] if sft_only or fixed is not None or ranked else list(classic_full.GRID)),
                 f"Unexpected validation weights in {config}",
             )
         require(
@@ -289,6 +314,15 @@ def planned_runs(base, bundle, training=None):
                         require(epoch["accuracy_ratio"] == ratios[-1] and epoch["ratios_to_sft"] == ratios,
                                 f"Incorrect SFT reference ratios in {d}")
                         pts = val.get("points", [val])
+                        if cfg.get("protocol_version") == "mogfn-eligible-v2":
+                            tails = [p["tail_ndcg"] for p in pts if p["tail_ndcg"] is not None]
+                            require(epoch["beam_tail_ndcg"] == (sum(tails)/len(tails) if tails else None),
+                                    "Validation Tail NDCG mismatch")
+                            require(all(p["num_beams"] == cfg["beam_width"] and
+                                        p["num_return_sequences"] == cfg["num_return_sequences"] and
+                                        p["beam_normalization"] == "eligible_children" and
+                                        p["history_policy"] == "exclude_observed_history" and
+                                        p["split"] == "validation" for p in pts), "Mixed validation protocol")
                         hv = hypervolume([(r["ndcg"], r["novelty"]) for r in pts])
                         require(epoch["beam_hv"] == hv and val["beam_hv"] == hv, "Validation HV mismatch")
                 require(
@@ -353,7 +387,7 @@ def planned_runs(base, bundle, training=None):
                     reward=reward,
                     train_batch=cfg["batch_size"],
                     best_epoch=best["epoch"],
-                    epochs=result["epochs"],
+                    epochs=result["epochs"], training_steps=result.get("steps"),
                     lambda_aux=result["lambda_aux"],
                     val_hv=val["beam_hv"],
                     selection_grid=grid,
@@ -460,7 +494,10 @@ class TestMetrics:
             len(wide) == len(self.users) and list(wide.columns) == list(range(1, width + 1)),
             "User or rank count mismatch",
         )
-        return wide.loc[self.users].to_numpy(dtype=np.int64)
+        top = wide.loc[self.users].to_numpy(dtype=np.int64)
+        if exclude_seen:
+            require(not (top[:,:,None] == self.history[:,None,:]).any(), "Seen item in test output")
+        return top
 
     def score(self, top):
         require(
@@ -509,6 +546,8 @@ def fixed_fronts(rows):
                 f"Incomplete or duplicate Fixed weights: {key}")
         result.append(dict(zip(fields, key), run="fixed", runs=[r["run"] for r in group],
                            checkpoints=[r["checkpoint_sha256"] for r in group],
+                           training_epochs=sum(r["epochs"] for r in group) if all("epochs" in r for r in group) else None,
+                           training_steps=sum(r["training_steps"] for r in group) if all(r.get("training_steps") for r in group) else None,
                            grid_hv=hypervolume([(r["ndcg10"], r["novelty10"]) for r in group])))
     return result
 
@@ -558,6 +597,7 @@ def evaluate(args):
         )
     ]
     require(len(raw.dataset) == len(evaluator.users) == 22363, "Wrong test split size")
+    metrics = CatalogMetrics(inputs, batches, evaluator.users, args.device)
     results = []
     fronts = []
     for path, meta, info, points in runs:
@@ -602,7 +642,7 @@ def evaluate(args):
                     writer.abort()
                     raise
             top = evaluator.read_top(out, info["num_return_sequences"], exclude_seen=info["exclude_seen_items"])
-            row = dict(provenance, **evaluator.score(top), tag=tag, rec_sha256=digest)
+            row = dict(provenance, **evaluator.score(top), **metrics.score(top), tag=tag, rec_sha256=digest)
             _write(directory / "point.json", row)
             results.append(row)
             _write(args.recommendations_output / "points.json", results)
@@ -652,7 +692,7 @@ def evaluate(args):
     print("Complete", len(results))
 
 
-if __name__ == "__main__":
+def main():
     p = argparse.ArgumentParser(description=__doc__)
     p.add_argument("--base", required=True, type=Path)
     p.add_argument("--root", type=Path, help="Prepared dataset root. Defaults to BASE/results")
@@ -665,3 +705,7 @@ if __name__ == "__main__":
     args = p.parse_args()
     with _lock(args.recommendations_output):
         evaluate(args)
+
+
+if __name__ == "__main__":
+    main()

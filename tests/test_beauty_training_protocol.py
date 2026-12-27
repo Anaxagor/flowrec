@@ -163,3 +163,14 @@ def test_restore_rejects_mismatched_training_metadata(tmp_path):
         test_run.restore(None, checkpoint, {"seed": 43}, info, "cpu")
     with pytest.raises(ValueError, match="Auxiliary weight"):
         test_run.restore(None, checkpoint, {"seed": 42}, dict(info, lambda_aux=0.4), "cpu")
+
+
+def test_matched_epoch_streams_across_launchers():
+    from scripts.beauty_conditional import pareto_full
+    from scripts.mor_amazon import train
+    keys = [train.epoch_keys(s, e) for s, e in [(42, 8), (43, 7), (44, 6)]]
+    assert len({key for streams in keys for key in streams}) == 9
+    for s, e in [(42, 8), (43, 7), (44, 6)]:
+        expected = torch.cat(fit.epoch_rows(2100, s, e))
+        for module in (train, pareto_full):
+            assert torch.equal(torch.cat(module.epoch_rows(2100, s, e)), expected)

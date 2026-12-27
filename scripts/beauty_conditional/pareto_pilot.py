@@ -1,4 +1,4 @@
-"""Matched Beauty pilot. No preference inputs, no test inference, full-vocabulary Beam-10."""
+"""Matched Beauty pilot. No preference inputs, no test inference, eligible-child Beam-10."""
 from __future__ import annotations
 
 import argparse

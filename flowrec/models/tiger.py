@@ -501,9 +501,6 @@ class TigerModel(FlowRecModel):
         IDs, plus the padded flat targets and their mask."""
         bsz, n_candidates, sid_len = candidate_token_ids.shape
         encoder_hidden, attention_mask = self._history_encoder_outputs(batch)
-        expanded_hidden = encoder_hidden.repeat_interleave(n_candidates, dim=0)
-        expanded_attention_mask = attention_mask.repeat_interleave(n_candidates, dim=0)
-
         flat_targets = candidate_token_ids.reshape(bsz * n_candidates, sid_len)
         if candidate_token_mask is None:
             flat_candidate_mask = torch.ones_like(flat_targets, dtype=torch.bool)
@@ -518,6 +515,15 @@ class TigerModel(FlowRecModel):
         )
         decoder_input_ids = torch.cat([start, target[:, :-1]], dim=1)
 
+        if getattr(self, "pack_sid_candidates", False) and n_candidates > 1:
+            from flowrec.evaluation.sid_decoding import packed_logits
+            logits = packed_logits(self, (encoder_hidden, attention_mask),
+                                   decoder_input_ids.view(bsz, n_candidates, sid_len),
+                                   pack=n_candidates)
+            return logits, target, flat_candidate_mask
+
+        expanded_hidden = encoder_hidden.repeat_interleave(n_candidates, dim=0)
+        expanded_attention_mask = attention_mask.repeat_interleave(n_candidates, dim=0)
         outputs = self.model(
             encoder_outputs=(expanded_hidden,),
             attention_mask=expanded_attention_mask,
@@ -703,21 +709,24 @@ class TigerModel(FlowRecModel):
             Tensor of shape [B, K, sid_len] with vocabulary-indexed token IDs
             (pre-offset, as stored in the semantic ID file), where K = num_return_sequences.
         """
-        num_beams = num_beams or self._num_beams
-        num_return_sequences = num_return_sequences or self._num_return_sequences
+        if num_beams is not None and num_beams < 1:
+            raise ValueError("num_beams must be positive")
+        if num_return_sequences is not None and num_return_sequences < 1:
+            raise ValueError("num_return_sequences must be positive")
+        num_beams = self._num_beams if num_beams is None else num_beams
+        num_return_sequences = self._num_return_sequences if num_return_sequences is None else num_return_sequences
         max_new_tokens = max_new_tokens or self._sem_id_len
-        if not do_sample:
-            num_beams = max(int(num_beams), int(num_return_sequences))
-        else:
-            num_beams = max(int(num_beams), 1)
+        strict = num_beams > 1 or not do_sample
+        if strict and not constrain_valid_sequences:
+            raise ValueError("Beam search requires valid semantic-ID continuations")
+        if num_beams < 1 or num_return_sequences < 1 or (not do_sample and num_return_sequences > num_beams):
+            raise ValueError("num_beams must cover num_return_sequences")
 
         b = batch["user_ids"].size(0)
         inputs = self._encoder_kwargs(batch, b)
         device = inputs["attention_mask"].device
 
-        if num_beams > 1 and not constrain_valid_sequences:
-            raise ValueError("Beam search requires valid semantic-ID continuations")
-        if num_beams > 1 and self.item_semantic_ids.numel() == 0:
+        if strict and self.item_semantic_ids.numel() == 0:
             raise ValueError("Beam search requires a non-empty semantic catalog")
         processors = LogitsProcessorList()
         if (constrain_valid_sequences or exclude_seen_items) and self.item_semantic_ids.numel() > 0:
@@ -733,13 +742,13 @@ class TigerModel(FlowRecModel):
 
             if exclude_seen_items:
                 visited_item_ids = self._history_semantic_row_ids(batch, device=device)
-                if num_beams > 1 and visited_item_ids is None:
+                if strict and visited_item_ids is None:
                     raise ValueError("Beam history exclusion requires mapped semantic rows")
                 if visited_item_ids is not None and visited_item_ids.numel() > 0:
                     max_idx = self.item_semantic_ids.size(0) - 1
                     out_of_range = (visited_item_ids >= 0) & (visited_item_ids > max_idx)
                     if out_of_range.any():
-                        if num_beams > 1:
+                        if strict:
                             raise ValueError("Beam history row outside semantic catalog")
                         log.warning(
                             "%d visited semantic row IDs exceed semantic-ID table size (%d); ignoring them.",
@@ -757,7 +766,7 @@ class TigerModel(FlowRecModel):
                             step_token_to_items=step_token_to_items,
                         )
                     )
-        if num_beams > 1:
+        if strict:
             available = self.item_semantic_ids.size(0)
             if isinstance(processors[-1], TIGERSeenItemsLogitsProcessor):
                 available -= int(processors[-1].visited_mask.sum(1).max())

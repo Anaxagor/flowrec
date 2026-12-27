@@ -1,0 +1,31 @@
+objective:
+  sft_weight: 1.0
+  auxiliary_loss: tb
+  rho: 1.0
+  sft_to_conditioner: true
+reward:
+  scalarization: geometric
+  tau: 8
+preferences:
+  distribution: dirichlet
+  alpha: [1.0, 1.0]
+  injection: decoder_film
+  encoding: raw
+sampling:
+  strategy: policy
+  num_auxiliary_trajectories: 4
+  exploration_epsilon: 0.1
+  include_positive_in_auxiliary: false
+generation:
+  constrain_valid_sequences: true
+  strict_constraints: true
+  normalization: eligible_children
+  exclude_seen_items: true
+  num_beams: 100
+  num_return_sequences: 20
+selection:
+  metric: constrained_hypervolume
+  objectives: ["ndcg@10", "novelty@10"]
+  accuracy_metric: "ndcg@10"
+  accuracy_omega: 1.0
+  min_accuracy_ratio: 0.95

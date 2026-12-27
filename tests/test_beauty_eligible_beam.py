@@ -168,3 +168,45 @@ def test_beam_cannot_disable_constraints_or_normalization():
     scores = torch.tensor([[-torch.inf, -torch.inf], [-100., -torch.inf], [3., 1.]])
     probs = eligible_log_probs(scores).exp()
     torch.testing.assert_close(probs.sum(-1), torch.tensor([0., 1., 1.]))
+
+
+@torch.inference_mode()
+def test_paired_ablation_keeps_constraints_and_charges_full_vocabulary_mass():
+    from flowrec.evaluation.sid_decoding import paired_beam
+
+    inputs, model, batch = tiny_tiger()
+    batch = history_batch(inputs, batch, [[1, 2, 2], [4, 9, 15]])
+    trie = SIDTrie(inputs.tokens, "cpu")
+    pair = paired_beam(model, batch, trie, num_beams=120, num_return_sequences=20)
+    expected = decode(model, batch, trie, decoder="beam", num_beams=120, num_return_sequences=20)
+    for got, default in zip(pair["eligible_children"], expected):
+        torch.testing.assert_close(got, default, rtol=0, atol=0)
+    # Independent reference, all SID paths before exclusion, no pruning.
+    paths = inputs.tokens.expand(2, -1, -1)
+    logits = model.candidate_token_logits(batch, candidate_token_ids=paths)
+    scores = logits.log_softmax(-1).gather(-1, paths[..., None]).squeeze(-1).sum(-1)
+    scores.scatter_(1, batch["history_item_ids"]-1, -torch.inf)
+    reference, ranking = scores.topk(20)
+    ids, lp = pair["full_vocabulary"]
+    torch.testing.assert_close(lp, reference, rtol=1e-5, atol=1e-5)
+    assert torch.equal(ids, ranking+1)
+    for items, values in pair.values():
+        assert not (items[:, :, None] == batch["history_item_ids"][:, None, :]).any()
+        assert torch.isfinite(values).all()
+        assert items.sort(1).values.diff(dim=1).gt(0).all()
+
+
+def test_paired_singleton_and_no_sampling_override():
+    from flowrec.evaluation.sid_decoding import paired_beam
+
+    inputs, model, batch = tiny_tiger()
+    trie = SIDTrie(inputs.tokens, "cpu")
+    one = history_batch(inputs, batch, [list(range(1,120)), list(range(2,121))])
+    pair = paired_beam(model, one, trie, num_beams=10, num_return_sequences=1)
+    assert torch.equal(pair["eligible_children"][0], pair["full_vocabulary"][0])
+    assert pair["eligible_children"][1].eq(0).all()
+    assert pair["full_vocabulary"][1].lt(0).all()
+    with pytest.raises(TypeError):
+        decode(model, one, trie, decoder="sample", normalization="full_vocabulary")
+    with pytest.raises(ValueError, match="eval"):
+        paired_beam(model.train(), batch, trie, num_beams=10, num_return_sequences=1)

@@ -13,7 +13,11 @@ import torch
 from torch import nn
 from torch.utils.data import DataLoader
 
-from flowrec.models.sid_beam import eligible_log_probs
+from flowrec.evaluation.sid_decoding import unique_history
+from flowrec.ft_methods.mogfn.calibration import _norm
+from flowrec.ft_methods.mogfn.flows import EligibleTrie
+from flowrec.ft_methods.mogfn.objectives import weighted_sft
+from flowrec.ft_methods.mogfn.scalarization import dense_target, eligible_mask, log_components, log_utility
 from scripts.beauty_conditional.evaluate import SIDTrie, evaluate_grid, hypervolume
 
 OMEGAS = (0., .2, .4, .6, .8, 1.)
@@ -76,16 +80,6 @@ class ConditionalTiger(nn.Module):
         return self.base.candidate_token_logits(self.encoded_batch(batch), candidate_token_ids=candidate_token_ids)
 
 
-def weighted_sft(logits, ids, mask, weights):
-    loss = nn.functional.cross_entropy(logits.transpose(1, 2), ids, reduction="none")
-    return ((loss * mask).sum(1) / mask.sum(1).clamp_min(1) * weights).mean()
-
-
-def unique_history(batch):
-    hist = batch["history_item_ids"].masked_fill(~batch["history_mask"].bool(), 0).sort(1).values
-    return torch.cat([hist[:, :1], hist[:, 1:].masked_fill(hist[:, :-1] == hist[:, 1:], 0)], dim=1)
-
-
 @torch.no_grad()
 def teacher_scores(teacher, batch, item_ids=None):
     """Bypass SASRec.score_items which scores the entire catalogue even for named candidates."""
@@ -98,111 +92,6 @@ def teacher_scores(teacher, batch, item_ids=None):
     if item_ids is None:
         return state @ teacher.item_embedding.weight[1:].T
     return torch.bmm(teacher.item_embedding(item_ids), state.unsqueeze(-1)).squeeze(-1)
-
-
-def log_components(scores, novelty, *, tau=8):
-    return tau * nn.functional.logsigmoid(scores.double()).clamp_min(math.log(1e-6)), tau * novelty.double().clamp_min(1e-6).log()
-
-
-def log_utility(rel, nov, omega, formulation, normalizers=None):
-    w = omega.reshape(-1, 1).double()
-    if formulation == "F3":
-        zr, zv = normalizers.unbind(-1)
-        return torch.logaddexp(w.log() + rel - zr[:, None], torch.log1p(-w) + nov - zv[:, None])
-    if formulation not in ("F1", "F2"):
-        raise ValueError("Unknown formulation")
-    return w * rel + (1 - w) * nov
-
-
-def eligible_mask(history, n):
-    allowed = torch.ones((history.size(0), n + 1), dtype=torch.bool, device=history.device)
-    allowed.scatter_(1, history, False)
-    return allowed[:, 1:]
-
-
-def dense_target(scores, novelty, history, omega, formulation, *, tau=8):
-    rel, nov = log_components(scores, novelty[None], tau=tau)
-    allowed = eligible_mask(history, novelty.numel())
-    z = None
-    if formulation == "F3":
-        z = torch.stack([x.masked_fill(~allowed, -torch.inf).logsumexp(1) for x in (rel, nov)], dim=1)
-    utility = log_utility(rel, nov, omega, formulation, z).masked_fill(~allowed, -torch.inf)
-    return utility.softmax(dim=-1)
-
-
-class EligibleTrie(SIDTrie):
-    """Reuse the decoder topology but look up eligibility only below visited nodes."""
-    def __init__(self, tokens, device):
-        super().__init__(tokens, device)
-        self.edges = list(zip(self.edge_tokens, self.children, self.sizes))
-        self.tokens = nn.functional.pad(tokens, (0, 0, 1, 0)).to(device)
-        self.n = tokens.size(0)
-
-    def branches(self, depth, parents, history):
-        edge, child_table, count = self.edges[depth]
-        child = child_table[parents]
-        tokens = edge[parents]
-        blocked = self.paths[depth][history].masked_fill(history == 0, -2)
-        # An action dies when all unique descendant items are blocked.
-        used = (child.unsqueeze(-1) == blocked[:, None, None, :]).sum(-1)
-        valid = child.ge(0) & count[child.clamp_min(0)].gt(used)
-        return tokens.clamp_min(0), child.clamp_min(0), valid
-
-    def transitions(self, logits, items, history, q=None, *, strict=True):
-        if not strict and q is not None:
-            raise ValueError("Non-strict mode is for scoring, not training")
-        if ((items < 1) | (items > self.n)).any():
-            raise ValueError("Candidate outside the SID catalog")
-        if q is not None:
-            q = q.detach()
-        parents = torch.zeros_like(items)
-        selected, targets, cross_entropies = [], [], []
-        for d in range(len(self.edges)):
-            tokens, child, valid = self.branches(d, parents, history)
-            log_p = eligible_log_probs(logits[:, :, d].gather(-1, tokens).masked_fill(~valid, -torch.inf))
-            truth = self.tokens[items, d, None]
-            match = tokens.eq(truth) & valid
-            missing = ~match.any(-1)
-            if strict and missing.any():
-                row, col = missing.nonzero()[0].tolist()
-                raise ValueError(f"Forbidden SID row={row} item={items[row,col].item()} depth={d}")
-            chosen = match.long().argmax(-1, keepdim=True)
-            selected.append(log_p.gather(-1, chosen).squeeze(-1).masked_fill(missing, -torch.inf))
-            if q is not None:
-                # Sum sibling masses independently in float64. Tiny leaves survive tau=8.
-                masses = q.new_zeros((q.size(0), self.edges[d][2].numel()))
-                masses.scatter_add_(1, self.paths[d][1:].expand_as(q), q)
-                branch = masses.gather(1, child.flatten(1)).reshape_as(child).masked_fill(~valid, 0)
-                mass = branch.sum(-1, keepdim=True)
-                if not (mass > 0).all():
-                    raise ValueError("Zero target mass at sampled SID prefix")
-                branch = branch / mass
-                targets.append(branch.gather(-1, chosen).squeeze(-1).log())
-                cross_entropies.append(-(branch * log_p.masked_fill(~valid, 0)).sum(-1))
-            parents = child.gather(-1, chosen).squeeze(-1)
-        return tuple(torch.stack(v, -1) if v else None for v in (selected, targets, cross_entropies))
-
-    @torch.no_grad()
-    def policy_sample(self, base, encoded, hist, m):
-        b = hist.size(0)
-        parents = hist.new_zeros((b, m))
-        paths = hist.new_zeros((b, m, len(self.edges)))
-        for d in range(len(self.edges)):
-            logits = base.candidate_token_logits(encoded, candidate_token_ids=paths[:, :, :d + 1])[:, :, -1]
-            tokens, child, valid = self.branches(d, parents, hist)
-            p = logits.gather(-1, tokens).masked_fill(~valid, -torch.inf).softmax(-1)
-            a = torch.multinomial(p.flatten(0, 1), 1).reshape(b, m, 1)
-            parents = child.gather(-1, a).squeeze(-1)
-            paths[:, :, d] = tokens.gather(-1, a).squeeze(-1)
-        return self.leaf_items[parents]
-
-    def uniform_sample(self, history, m):
-        """Uniform with replacement using rank selection among gaps in the observed IDs."""
-        n = self.n - history.ne(0).sum(1)
-        items = (torch.rand((len(n), m), device=n.device, dtype=torch.float64) * n[:, None]).long() + 1
-        for seen in history.sort(1).values.unbind(1):
-            items += (seen[:, None] > 0) & (items >= seen[:, None])
-        return items
 
 
 def _timestamp(device):
@@ -329,14 +218,6 @@ def _indices(n, b, steps, seed):
     while len(result) < steps:
         result.extend(torch.randperm(n, generator=g).split(b)[:n // b])
     return result[:steps]
-
-
-def _norm(loss, parameters, retain_graph=False):
-    gradients = torch.autograd.grad(loss, parameters, retain_graph=retain_graph)
-    norm = torch.stack([x.detach().norm().double() for x in gradients]).norm().item()
-    if not math.isfinite(norm) or norm <= 0:
-        raise FloatingPointError(f"Zero or non-finite calibration gradient {norm}")
-    return norm
 
 
 def selection(rows):

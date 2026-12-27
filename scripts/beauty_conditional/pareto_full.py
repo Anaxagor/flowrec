@@ -23,14 +23,14 @@ from scripts.beauty_conditional.omega_heads import MultiHeadTiger
 from scripts.beauty_conditional.rt_model import RTConditionalTiger, evaluate_grid
 from scripts.beauty_conditional.train import dense_target, teacher_scores, unique_history, selection
 from scripts.mor_amazon.train import (
-    BASE_LR, IMPROVEMENT, TIE, _lock, _save, select_epoch,
+    BASE_LR, IMPROVEMENT, TIE, _lock, _save, select_epoch, epoch_keys,
 )
 
 BATCH, MIN_EPOCHS, MAX_EPOCHS, PATIENCE = 2048, 10, 500, 5
 
 
 def epoch_rows(n, seed, epoch):
-    generator = torch.Generator().manual_seed(seed + epoch)
+    generator = torch.Generator().manual_seed(epoch_keys(seed, epoch)[0])
     return torch.randperm(n, generator=generator).split(BATCH)
 
 
@@ -54,8 +54,7 @@ def train_cell(inputs, trie, collate, cache, validate, path, seed, reward, metho
     classic = reward in ("F1", "linear")
     if reward == "linear":
         from scripts.beauty_conditional.linear_reward import linear_target
-    if fixed_omega is not None:
-        torch.manual_seed(seed)  # Identical initial conditioner in both fixed runs.
+    torch.manual_seed(seed)  # Pair initial weights across all arms.
     if multihead:
         model = MultiHeadTiger(inputs.model, len(GRID))
     elif classic:
@@ -130,7 +129,7 @@ def train_cell(inputs, trie, collate, cache, validate, path, seed, reward, metho
     initial_hv = json.loads((path.parents[1] / "initial/validation-0.json").read_text())["beam_hv"]
     while not (len(history) >= 1 if smoke else stopping(history, initial_hv)):
         epoch = len(history) + 1
-        torch.manual_seed(seed + epoch)
+        torch.manual_seed(epoch_keys(seed, epoch)[1])
         batches = epoch_rows(n, seed, epoch)
         if smoke:
             batches = batches[0].split(37)
@@ -220,6 +219,7 @@ def run(args):
                   clip=.5, objective="SFT + lambda * auxiliary", rho=1, calibration_seed=1742,
                   calibration_batches=5, calibration_batch_size=BATCH, dropout=False, conditional=False,
                   optimizer="AdamW", train_rows=n, validation_rows=size, beam_width=10, split="validation",
+                  epoch_rng="2*(1000*seed+epoch) + [0:shuffle,1:sampling]",
                   normalization="eligible_children", cache=manifest, smoke=args.smoke,
                   source={file.name:sha256_file(file) for file in (
                       Path(__file__), Path(__file__).with_name("pareto_pilot.py"),

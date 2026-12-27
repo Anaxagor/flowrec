@@ -6,11 +6,17 @@ import copy
 import json
 import shutil
 import time
+import platform
 from pathlib import Path
 
 import numpy as np
 import pandas as pd
 import torch
+from scripts.beauty_conditional import section5
+from flowrec.ft_methods.mogfn.calibration import calibrate
+from flowrec.ft_methods.mogfn.cache import RewardCache, identity as cache_identity
+from flowrec.ft_methods.mogfn.checkpoints import save_best, capture_progress, resume_progress
+from flowrec.ft_methods.mogfn.method import select_epoch, should_stop, paired_backward
 from torch.utils.data import DataLoader
 
 from flowrec.data.indexed_batches import create_indexed_parts
@@ -79,24 +85,21 @@ CONSTRAINED_RULE = "max_feasible_hv_then_tail_then_earliest"
 def classic_cells(loss):
     if loss is None:
         return CELLS
-    if loss not in sequential_front.STUDIES:
+    if loss == "sft":
+        return [(None, loss)]
+    if loss != "subtb" and loss not in sequential_front.STUDIES:
         raise ValueError(f"Unknown loss {loss}")
     return [("F1", loss)]
 
 
-def select_epoch(history, metric="beam_hv", *, floor=None):
-    if metric == "ndcg5":
-        return max(history, key=lambda row: (row["ndcg5"], -row["epoch"]))
-    feasible = (r for r in history if floor is None or r["accuracy_ratio"] >= floor)
-    return max(feasible, default=None, key=lambda r: (
-        r["beam_hv"], r["beam_tail_ndcg"] if r["beam_tail_ndcg"] is not None else -1, -r["epoch"]
-    ))
-
-
 def stopping(history, initial_hv, metric="beam_hv", max_epochs=MAX_EPOCHS, *, floor=None):
+    if floor is not None or not history or "accuracy_ratio" in history[0]:
+        return should_stop(history, metric=metric, floor=floor, min_epochs=MIN_EPOCHS,
+                           max_epochs=max_epochs, patience=PATIENCE)
+    # Legacy .args compared against epoch zero. Keep that behavior for their histories only.
     peak, stale = initial_hv, 0
     for row in history:
-        if (floor is None or row["accuracy_ratio"] >= floor) and row[metric] > peak:
+        if row[metric] > peak:
             peak, stale = row[metric], 0
         elif row["epoch"] > MIN_EPOCHS:
             stale += 1
@@ -165,25 +168,20 @@ def control_probe(model, inputs, trie, loader, device, tau, *, band=None, reward
     return rows
 
 
-def paired_backward(model, sft, weighted_aux, detach):
-    # Shared forward. Restrict only SFT's backward to the backbone for detach.
-    sft.backward(inputs=list(model.base.parameters()) if detach else None, retain_graph=True)
-    weighted_aux.backward()
-
-
 def train_cell(inputs, trie, collate, n, validate, path, seed, method, args, val,
-               *, reward="F1", bands=None, factors=None, ranks=None):
+               *, reward="F1", bands=None, factors=None, ranks=None, reward_cache=None):
     device, smoke, tau = args.device, args.smoke, args.tau
     torch.manual_seed(seed)
     architecture = dict(injection=args.injection, encoding=args.encoding)
     fixed = getattr(args, "fixed_omega", None)
-    conditional = fixed is None and ranks is None
+    conditional = fixed is None and ranks is None and method != "sft"
     if conditional:
         model = RTConditionalTiger(inputs.model, **architecture)
     else:
-        architecture = dict(fixed_omega=fixed) if ranks is None else {}
+        architecture = dict(fixed_omega=fixed) if fixed is not None else {}
         model = ConditionalTiger(copy.deepcopy(inputs.model), conditional=False).requires_grad_(True)
     model.to(device).eval()
+    model.base.pack_sid_candidates = bool(args.loss and not args.unpacked_candidates)
     novelty = inputs.novelty[1:].to(device)
     params = list(model.parameters())
     if not all(p.requires_grad for p in params):
@@ -196,6 +194,14 @@ def train_cell(inputs, trie, collate, n, validate, path, seed, method, args, val
         bound = layer.in_features ** -0.5
         torch.nn.init.uniform_(layer.weight, -bound, bound)
     rho = 2. if ablation == "lambda2" else 1.
+    study5 = getattr(args, "section5", False)
+    if study5:
+        rho = args.rho
+        if args.detach_conditioner:
+            flags.append("detach")
+        policy_rng = torch.Generator(device=device).manual_seed(1000001742)
+    else:
+        policy_rng = None
     groups = params
     if "mlp_lr10" in flags:
         groups = [dict(params=model.base.parameters()),
@@ -207,10 +213,18 @@ def train_cell(inputs, trie, collate, n, validate, path, seed, method, args, val
         if not torch.equal(data["example_indices"], idx):
             raise RuntimeError("Requested and collated example indices differ")
         batch = _move(data, device)
+        if method == "sft":
+            ids = batch["target_token_ids"]
+            logits = model.candidate_token_logits(batch, candidate_token_ids=ids[:, None])
+            sft = curriculum.weighted_sft(logits[:, 0], ids, batch["target_token_mask"],
+                                          logits.new_ones(len(ids)))
+            return sft, sft.new_zeros(())
         # The fixed control consumes the same RNG draw as its conditioned pair.
         # The older unconditional rank study had no preference draw.
         if ranks is None:
             omega = torch.rand(len(idx), device=device)
+            if study5:
+                omega = section5.preference(omega, args.omega_distribution)
             if conditional:
                 batch["omega"] = omega
             else:
@@ -219,19 +233,39 @@ def train_cell(inputs, trie, collate, n, validate, path, seed, method, args, val
         if bands is not None:
             q = sequential_front.target(inputs, batch, history, bands[0], idx.to(device), reward, tau)
             return sequential_front.losses(model, trie, batch, history, q, check, method=method)
-        scores = teacher_scores(inputs.teacher, batch)
-        items = curriculum.sample(scores, history, batch["target_item_ids"], update)
-        if ranks is not None:
-            q = pareto_cache.targets(ranks[idx.numpy(), pareto_cache.LABELS.index(reward)], device)
-        elif factors is not None:
-            q = factors.target(reward, batch, scores, history, omega)
+        if reward_cache is not None:
+            q, scores = reward_cache.lookup(data["example_indices"], history, omega, tau)
         else:
-            q = curriculum_target(scores, novelty, history, omega, reward, tau, trie=trie)
+            scores = teacher_scores(inputs.teacher, batch)
+            if ranks is not None:
+                q = pareto_cache.targets(ranks[idx.numpy(), pareto_cache.LABELS.index(reward)], device)
+            elif factors is not None:
+                q = factors.target(reward, batch, scores, history, omega)
+            else:
+                q = curriculum_target(scores, novelty, history, omega, reward, tau, trie=trie)
+        # Keep the original RNG stream for omega, including the control draw on Policy/Target.
+        # Only Curriculum uses this draw. Its proposal requires untransformed SASRec logits.
+        if scores is None:
+            scores = (torch.zeros_like(q) if args.path_sampler in ("policy", "target")
+                      else teacher_scores(inputs.teacher, batch))
+        items = curriculum.sample(scores, history, batch["target_item_ids"], update)
+        if study5 and args.path_sampler != "curriculum":
+            if args.path_sampler == "policy":
+                aux_items = section5.policy_paths(model, trie, batch, history, policy_rng,
+                                                  args.auxiliary_draws, args.exploration_epsilon)
+            elif args.path_sampler == "target":
+                aux_items = torch.multinomial(q, args.auxiliary_draws, replacement=True, generator=policy_rng) + 1
+            else:
+                aux_items = items[:, 1:]
+            return section5.auxiliary_only(model, trie, batch, aux_items, history, q, method, check)
         return curriculum.losses(model, trie, batch, items, history, q, method, check)
 
     meta = dict(seed=seed, reward=reward, method=method, config=sha256_file(path.parents[1] / "config.json"),
                 architecture=architecture, parameters=sum(p.numel() for p in params))
     latest = path / "last.pt"
+    compact = bool(args.loss and not args.archive_epochs)
+    partial = path / "partial.pt"
+    pending = path / "pending.pt"
     history = []
     step = 0
     lam = 0.
@@ -242,10 +276,16 @@ def train_cell(inputs, trie, collate, n, validate, path, seed, method, args, val
         model.load_state_dict(state["model"])
         opt.load_state_dict(state["optimizer"])
         history, step, lam = state["history"], state["step"], state["lambda_aux"]
+        if state["epoch"] != len(history) or not history or history[-1]["step"] != step:
+            raise RuntimeError("Checkpoint does not match the recorded training history")
+        if method != "sft" and lam != json.loads((path/"calibration.json").read_text())["lambda_aux"]:
+            raise RuntimeError("Checkpoint calibration mismatch")
         # A crash can leave history.json one epoch behind, even at early stop.
         _write(path / "history.json", history)
         del state
-    elif (path / "epoch-1.pt").is_file():
+    elif method == "sft":
+        lam = 0.
+    elif (path / "epoch-1.pt").is_file() or partial.is_file() or pending.is_file():
         lam = json.loads((path / "calibration.json").read_text())["lambda_aux"]
     else:
         torch.manual_seed(1742)
@@ -254,7 +294,7 @@ def train_cell(inputs, trie, collate, n, validate, path, seed, method, args, val
         for idx in calibration:
             sft, aux = loss_pair(idx, 0, check=True)
             norms.append(dict(sft=_norm(sft, params, True), aux=_norm(aux, params)))
-        lam = rho * sum(g["sft"] for g in norms) / sum(g["aux"] for g in norms)
+        lam = calibrate(norms, rho)
         _write(path / "calibration.json", dict(seed=1742, rho=rho, norms=norms, lambda_aux=lam,
                                                rows=[i.tolist() for i in calibration]))
     print("training", path, "lambda", lam, "completed epochs", len(history), flush=True)
@@ -269,12 +309,16 @@ def train_cell(inputs, trie, collate, n, validate, path, seed, method, args, val
         epoch = len(history) + 1
         shuffle_key, sampling_key = epoch_seeds(seed, epoch)
         torch.manual_seed(sampling_key)
+        if study5:
+            policy_rng.manual_seed(1000000000 + sampling_key)
         batches = epoch_rows(n, seed, epoch)
         if smoke:
             batches = batches[0].split(37)
         if shutil.disk_usage(path).free < 2 * 1024**3:
             raise RuntimeError("Less than 2 GiB free before epoch. Preserve checkpoints and resume with more space.")
-        checkpoint = path / f"epoch-{epoch}.pt"
+        checkpoint = pending if compact else path / f"epoch-{epoch}.pt"
+        if compact and pending.exists() and history and sha256_file(pending)==history[-1]["validation"]["checkpoint"]:
+            pending.unlink()  # crash between committing last.pt and rotating the pending copy
         if checkpoint.is_file():
             # The optimizer finished this epoch before validation or last.pt was committed.
             saved = torch.load(checkpoint, weights_only=True, map_location="cpu")
@@ -287,12 +331,20 @@ def train_cell(inputs, trie, collate, n, validate, path, seed, method, args, val
             del saved
         else:
             start = time.monotonic()
-            seen = 0
-            with (path / f"epoch-{epoch}.jsonl").open("w", buffering=1) as log:
-                for pos, idx in enumerate(batches, 1):
+            log_path = path / f"epoch-{epoch}.jsonl"
+            offset, seen = resume_progress(partial, log_path, model, opt, policy_rng, device,
+                                           meta, epoch, step, lam, batches)
+            step += offset
+            with log_path.open("a" if offset else "w", buffering=1) as log:
+                for pos, idx in enumerate(batches[offset:], offset+1):
                     opt.zero_grad(set_to_none=True)
                     sft, aux = loss_pair(idx, step)
                     total = lam * aux if ablation == "no_sft" else sft + lam * aux
+                    diag = {}
+                    if study5 and (pos == 1 or pos % 32 == 0):
+                        diag = section5.gradients(model, sft, aux, lam, args.detach_conditioner)
+                        if step == 0 and args.injection == "hypernetwork" and not diag["conditioner"]["low_rank_b_grad"]:
+                            raise RuntimeError("Hypernetwork receives no initial auxiliary gradient")
                     if pilot or "detach" in flags:
                         paired_backward(model, sft, lam * aux, pilot == "detach" or "detach" in flags)
                     else:
@@ -304,9 +356,17 @@ def train_cell(inputs, trie, collate, n, validate, path, seed, method, args, val
                     row = dict(epoch=epoch, batch=pos, step=step, seen=seen,
                                shuffle_seed=shuffle_key, sampling_seed=sampling_key, sft=sft.item(), auxiliary=aux.item(),
                                loss=total.item(), grad=norm.item(), seconds=time.monotonic()-start)
-                    if bands is None:
+                    if study5:
+                        row.update(lambda_aux=lam, weighted_aux=lam*row["auxiliary"])
+                        if diag:
+                            row["gradients"] = diag
+                    if method != "sft" and bands is None and not (study5 and args.path_sampler in ("policy", "target")):
                         row["curriculum_alpha"] = curriculum.alpha(step - 1)
                     print(json.dumps(row, allow_nan=False), file=log)
+                    if (args.loss and args.snapshot_every and pos < len(batches)
+                            and pos % args.snapshot_every == 0):
+                        _save(partial, capture_progress(model, opt, policy_rng, device, meta, epoch,
+                                                        step, lam, pos, seen))
                     if pos == 1 or pos % 32 == 0 or pos == len(batches):
                         print(path.name, row, flush=True)
             if seen != n:
@@ -322,9 +382,14 @@ def train_cell(inputs, trie, collate, n, validate, path, seed, method, args, val
             ratios = relative_accuracy(validation, reference["ndcg"])
             history[-1]["accuracy_ratio"] = ratios[-1]
             history[-1]["ratios_to_sft"] = ratios
+        selected = select_epoch(history, metric, floor=floor)
+        if selected is history[-1]:
+            save_best(checkpoint, path / "best.pt", validation["checkpoint"])
         _save(latest, dict(payload, history=history, optimizer=opt.state_dict()))
         _write(path / "history.json", history)
-        selected = select_epoch(history, metric, floor=floor)
+        if compact:
+            pending.unlink()
+        partial.unlink(missing_ok=True)
         print("validated epoch", epoch, path, "selected", selected and selected["epoch"], flush=True)
     best = select_epoch(history, metric, floor=floor)
     if best is None:
@@ -333,11 +398,11 @@ def train_cell(inputs, trie, collate, n, validate, path, seed, method, args, val
                       lambda_aux=lam, best=None, best_accuracy=best_accuracy, final=history[-1])
         _write(path / "result.json", result)
         return result
-    source = path / f"epoch-{best['epoch']}.pt"
-    if sha256_file(source) != best["validation"]["checkpoint"]:
+    best_file = path / "best.pt"
+    if not best_file.exists() and not compact:
+        save_best(path / f"epoch-{best['epoch']}.pt", best_file, best["validation"]["checkpoint"])
+    if sha256_file(best_file) != best["validation"]["checkpoint"]:
         raise RuntimeError("Selected checkpoint differs from its evaluated weights")
-    shutil.copyfile(source, path / "best.pt.tmp")
-    (path / "best.pt.tmp").replace(path / "best.pt")
     model.load_state_dict(torch.load(path / "best.pt", weights_only=True, map_location="cpu")["model"])
     control = [] if not conditional else control_probe(model, inputs, trie, val, device, tau,
                             band=None if bands is None else bands[1], reward=reward, factors=factors)
@@ -369,6 +434,26 @@ def historical_validation(model, batches, grid, checkpoint, manifest):
 
 
 def check_options(args):
+    if args.reward_cache and (not args.loss or args.loss == "sft" or args.sequential_study):
+        raise ValueError("The geometric reward cache requires a single F1 loss")
+    if args.test_beams < 20 or (args.test_beams != 20 and not args.loss):
+        raise ValueError("Test Beam must cover top-20 and use the single-loss protocol")
+    if not 0 <= args.exploration_epsilon <= 1 or (args.path_sampler != "policy" and args.exploration_epsilon != .1):
+        raise ValueError("Exploration is defined only for policy sampling")
+    if args.auxiliary_draws < 1 or (args.path_sampler not in ("policy", "target") and args.auxiliary_draws != 3):
+        raise ValueError("Use a positive number of draws for policy or target")
+    if args.snapshot_every < 0:
+        raise ValueError("Invalid snapshot period")
+    if args.loss == "sft" and (args.section5 or args.fixed_omega is not None or
+            args.injection != "decoder_additive" or args.encoding != "raw" or args.tau != 8):
+        raise ValueError("SFT-only is unconditional and has no auxiliary options")
+    if getattr(args, "section5", False):
+        if not args.loss or args.fixed_omega is not None or args.sequential_study:
+            raise ValueError("Section 5 requires single-loss conditional F1 training")
+    elif (getattr(args, "rho", 1.) != 1. or getattr(args, "detach_conditioner", False)
+          or getattr(args, "path_sampler", "curriculum") != "curriculum"
+          or getattr(args, "omega_distribution", "uniform") != "uniform"):
+        raise ValueError("Section 5 options require --section5")
     if args.num_beams < args.num_return_sequences:
         raise ValueError("Beam width must cover the requested list length")
     if args.loss:
@@ -420,6 +505,10 @@ def run(args):
     inputs = load_inputs("beauty", "tiger", args.root)
     dataset, collate = create_indexed_parts(inputs.dm, None)
     n = 64 if args.smoke else len(dataset)
+    reward_cache = None
+    if args.reward_cache:
+        spec = cache_identity(inputs.manifest_sha256, args.root, n, inputs.tokens)
+        reward_cache = RewardCache(args.reward_cache, spec)
     inputs.teacher.to(args.device).eval().requires_grad_(False)
     trie = EligibleTrie(inputs.tokens, args.device)
     raw = inputs.dm.val_dataloader()
@@ -544,10 +633,40 @@ def run(args):
     if args.loss:
         config.update(loss=args.loss, accuracy_floor=args.accuracy_floor,
                       beam_width=args.num_beams, num_return_sequences=args.num_return_sequences,
-                      test_beam_width=20, test_num_return_sequences=20,
+                      test_beam_width=args.test_beams, test_num_return_sequences=20,
                       generation_exclude_seen_items=True, monitor=MONITOR, selection_rule=CONSTRAINED_RULE)
         for name in ("flowrec/models/sid_beam.py", "scripts/beauty_conditional/pareto_test.py"):
             config["source"][name] = sha256_file(name)
+    if getattr(args, "section5", False):
+        config.update(section5.metadata(args))
+        key = "scripts/beauty_conditional/section5.py"
+        config["source"][key] = sha256_file(key)
+        if args.path_sampler in ("policy", "target"):
+            for key in ("curriculum_steps", "alpha_start", "alpha_end", "num_negative_samples"):
+                del config[key]
+    if args.loss == "subtb":
+        config.update(subtb_lambda=1., subtb_segments="all")
+    if args.loss == "sft":
+        config.update(conditional=False, architecture={}, conditioner_init_seed=None,
+                      omega_train=None, omega_validation=[None], reward=None, tau=None,
+                      objective="SFT", sampler="gold", group_size=1, num_negative_samples=0,
+                      rho=None, calibration_batches=0, calibration_batch_size=0, calibration_seed=None)
+        for key in ("curriculum_steps", "alpha_start", "alpha_end"):
+            del config[key]
+    if reward_cache is not None:
+        config["reward_cache"] = reward_cache.manifest
+    config.update(protocol_version="mogfn-eligible-v2",
+                  runtime=dict(python=platform.python_version(), torch=str(torch.__version__),
+                               cuda=torch.version.cuda, requirements=sha256_file("requirements.txt")),
+                  strict_constraints=True, constrain_valid_sequences=True,
+                  archive_epochs=bool(args.archive_epochs or not args.loss),
+                  snapshot_every=args.snapshot_every if args.loss else 0,
+                  packed_candidates=bool(args.loss and not args.unpacked_candidates))
+    for file in sorted(Path("flowrec/ft_methods/mogfn").glob("*.py")):
+        config["source"][str(file)] = sha256_file(file)
+    for module in ("sid_decoding", "pareto", "mogfn_metrics"):
+        file = Path("flowrec/evaluation") / (module + ".py")
+        config["source"][str(file)] = sha256_file(file)
     if (out / "config.json").exists():
         if json.loads((out / "config.json").read_text()) != config:
             raise RuntimeError("Refusing to mix different training configurations")
@@ -598,7 +717,8 @@ def run(args):
         model = RTConditionalTiger(inputs.model, **config["architecture"]).to(args.device).eval()
         evaluate_grid(inputs, model, val, run="initial-token", split="validation",
                       checkpoint="SFT-" + inputs.manifest_sha256, output_dir=out,
-                      omegas=(.5,), decoders=("beam",))
+                      omegas=(.5,), decoders=("beam",), num_beams=args.num_beams,
+                      num_return_sequences=args.num_return_sequences)
         del model
     bands = None
     if study:
@@ -614,14 +734,14 @@ def run(args):
     finished = []
     for seed in seeds:
         for reward, method in cells:
-            name = f"{reward}_{method}"
+            name = f"{reward}_{method}" if reward else "sft"
             path = out / f"seed-{seed}" / name
             path.mkdir(parents=True, exist_ok=True)
             _write(out / "status.json", dict(current=str(path), completed=finished))
             result = path / "result.json"
             if not result.exists():
                 train_cell(inputs, trie, collate, n, validate, path, seed, method, args, val,
-                           reward=reward, bands=bands, factors=factors, ranks=ranks)
+                           reward=reward, bands=bands, factors=factors, ranks=ranks, reward_cache=reward_cache)
             record = json.loads(result.read_text())
             meta = record["meta"]
             if (meta["seed"], meta["reward"], meta["method"], meta["config"]) != (
@@ -649,7 +769,19 @@ def parse_args(argv=None):
     p.add_argument("--encoding", choices=ENCODINGS, default="raw")
     p.add_argument("--output", type=Path, required=True)
     p.add_argument("--device", default="cuda")
-    p.add_argument("--loss", choices=tuple(sequential_front.STUDIES))
+    p.add_argument("--loss", choices=(*sequential_front.STUDIES, "subtb", "sft"))
+    p.add_argument("--section5", action="store_true")
+    p.add_argument("--test-beams", type=int, default=20)
+    p.add_argument("--reward-cache", type=Path)
+    p.add_argument("--auxiliary-draws", type=int, default=3)
+    p.add_argument("--exploration-epsilon", type=float, default=.1)
+    p.add_argument("--archive-epochs", action="store_true", help="Keep all epoch snapshots in addition to best/last")
+    p.add_argument("--snapshot-every", type=int, default=32, help="Checkpoint every N batches (0 disables partial saves)")
+    p.add_argument("--unpacked-candidates", action="store_true", help="Use separate T5 decoder rows for parity checks")
+    p.add_argument("--rho", type=float, default=1., choices=section5.RHOS)
+    p.add_argument("--detach-conditioner", action="store_true")
+    p.add_argument("--omega-distribution", default="uniform", choices=section5.DISTRIBUTIONS)
+    p.add_argument("--path-sampler", default="curriculum", choices=section5.SAMPLERS)
     p.add_argument("--accuracy-floor", type=float, choices=(.95, .98))
     p.add_argument("--num-beams", type=int, default=10)
     p.add_argument("--num-return-sequences", type=int, choices=(10, 20), default=10)

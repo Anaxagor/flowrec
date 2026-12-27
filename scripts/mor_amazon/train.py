@@ -29,11 +29,19 @@ BASE_LR = {"tiger": 5e-5, "gpt2": 3e-5}
 DEFAULT_ROOT = Path(__file__).resolve().parents[2] / "artifacts/mor_amazon_full_20261205"
 
 
+def epoch_keys(seed, epoch):
+    """Independent keys for order, trajectory draws and preference draws."""
+    if not 0 <= seed < 1000000 or not 1 <= epoch < 1000:
+        raise ValueError("Invalid run seed or epoch")
+    key = 2 * (1000 * seed + epoch)
+    return key, key + 1, 2000000000 + key
+
+
 def epoch_rows(n, seed, epoch):
     """Shuffle the entire indexed train split, retaining the final partial batch."""
     if n < 1 or epoch < 1:
         raise ValueError("Expected a nonempty split and a one-based epoch")
-    generator = torch.Generator().manual_seed(seed + epoch)
+    generator = torch.Generator().manual_seed(epoch_keys(seed, epoch)[0])
     return torch.randperm(n, generator=generator).split(BATCH)
 
 
@@ -302,8 +310,7 @@ def _train(inputs, dataset, backbone, method, seed, device, dest, context, ancho
     trie = EligibleTrie(inputs.tokens, device)
     train_data, collate = create_indexed_parts(inputs.dm, None)
     omegas = OMEGAS if fixed is None else (fixed,)
-    rng = torch.Generator(device=device).manual_seed(seed)
-    torch.manual_seed(seed)
+    rng = torch.Generator(device=device)
     last = dest / "last.pt"
     progress = dict(epoch=1, batch=0, step=0, history=[], records=[], training_seconds=0., validation_seconds=0.)
     if last.exists():
@@ -321,6 +328,10 @@ def _train(inputs, dataset, backbone, method, seed, device, dest, context, ancho
     candidates.mkdir(exist_ok=True)
     while not stopping(progress["history"]):
         epoch = progress["epoch"]
+        if progress["batch"] == 0:  # Keep restored RNG states for mid-epoch resumes.
+            _, sampling, preference = epoch_keys(seed, epoch)
+            torch.manual_seed(sampling)
+            rng.manual_seed(preference)
         batches = epoch_rows(len(train_data), seed, epoch)
         for pos in range(progress["batch"], len(batches)):
             started = time.monotonic()
@@ -457,7 +468,8 @@ def run(root, dataset, backbone, method, seed, device):
                        batch_size=BATCH, min_epochs=MIN_EPOCHS, max_epochs=MAX_EPOCHS, patience=PATIENCE,
                        hv_min_delta=IMPROVEMENT, hv_tie=TIE, base_lr=BASE_LR[backbone], conditioning_lr=3e-4,
                        grad_clip=.5, weight_decay=.01, group_size=8, novelty_floor=.05, fixed_omega=FIXED.get(method),
-                       eval_seed=42, normalized=True, shuffle="seed + one-based epoch",
+                       eval_seed=42, normalized=True, shuffle="2*(1000*seed+epoch)",
+                       sampling_rng="shuffle+1", preference_rng="shuffle+2000000000",
                        dropout=False, gradient_accumulation=1, device_type=device.type)
         config = dest / "config.json"
         if config.exists() and json.loads(config.read_text()) != context:

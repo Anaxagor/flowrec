@@ -24,6 +24,88 @@ python -m scripts.mor_amazon.inputs --dataset beauty --root "$ROOT" \
 The examples assume the original 22,363 users, 12,101 items and 131,413 training
 examples. Data, model weights, compiled rankers and experiment results are external.
 
+## Current protocol
+
+The [YAML example](../configs/mogfn/protocol.yaml) uses SFT + TB, four independent policy
+paths, exploration 0.1 and decoder FiLM. Both passes use beam 100 and return 20 items.
+The completed Beauty studies below used validation beam 10 and test beam 20. A change of
+width at validation can change the selected epoch. Keep these studies separate.
+
+```bash
+python -m scripts.mogfn.prepare_inputs --root "$ROOT" --output "$ROOT/pair-audit.json"
+python -m scripts.mogfn.prepare_cache --root "$ROOT" --cache "$ROOT/rewards" --device cuda
+python -m scripts.mogfn.train --config configs/mogfn/protocol.yaml --root "$ROOT" \
+  --output "$ROOT/policy-tb" --reward-cache "$ROOT/rewards" --metrics-only-validation
+python -m scripts.mogfn.evaluate --root "$ROOT" --base "$ROOT" --training policy-tb \
+  --recommendations-output "$ROOT/test-policy-tb"
+python -m scripts.mogfn.report --root "$ROOT" --points "$ROOT/test-policy-tb/points.json" \
+  --output "$ROOT/report-policy-tb"
+```
+
+The cache is optional. It stores one FP32 matrix of log relevance, one log novelty
+vector and their checksums. For Curriculum add `--store-logits` at preparation time
+to avoid running SASRec for the proposal. This adds a second FP32 matrix.
+Smoke caches cover 64 rows. A full run checks the row count, catalog order,
+training split, teacher and transformation before opening a memory map.
+
+To reproduce the selection and decoding protocol of the 312 trainings use the
+single-loss CLI. These settings specify the experiment design. Old checkpoints
+keep their original code hashes and must use the matching code to resume.
+
+```bash
+python -m scripts.mogfn.train --root "$ROOT" --output "$ROOT/concat-tb" \
+  --loss tb --section5 --injection output_concat --encoding raw \
+  --accuracy-floor .95 --num-beams 10 --num-return-sequences 10 --test-beams 20
+```
+
+- Use `--loss prefix_ce`, `db`, `tb` or `subtb` for hybrid training. Use `--loss sft`
+  with no Section 5 or conditioning flags for the continued SFT control. Initialization
+  and continued SFT are distinct baselines. SFT always scores the purchase over the
+  full token vocabulary. TB uses the exact normalized terminal mass. SubTB averages
+  every nonempty contiguous segment with equal weight.
+- Section 5 supports `--path-sampler curriculum|curriculum_three|target|policy`,
+  `--auxiliary-draws` for independent draws, `--exploration-epsilon` for policy
+  proposals, `--omega-distribution`, `--rho` and `--detach-conditioner`. The latter
+  removes the SFT gradient from the conditioner while keeping both losses on TIGER.
+  Exploration affects sampling only. The loss uses the original eligible policy.
+- Fixed specialists use `--loss`, `--accuracy-floor` and one `--fixed-omega` per
+  directory without `--section5`. Pass all five directories to evaluation using
+  repeated `--training`. Group by seed before computing HV. Missing or duplicate
+  weights cannot produce a comparable five-point front. SFT-only gives one point.
+- Select among trained epochs using validation HV of NDCG@10 and Novelty@10
+  relative to (0,0), then mean Tail NDCG@10, then the earliest epoch. The floor is
+  relative to initial SFT at ω=1, or at the only point for SFT-only. Fixed models
+  below ω=1 have no floor. The same ranking controls patience, best weights and
+  reevaluation. A run with no eligible epoch reports `no_feasible_checkpoint`.
+- Repeat the same command and output directory to resume. The compact layout
+  stores `last.pt`, selected `best.pt`, an in-epoch `partial.pt` every 32 batches
+  and a temporary `pending.pt` while validating. Use `--snapshot-every` to change the
+  period, `--archive-epochs` for every epoch and `--unpacked-candidates` to check
+  the reference implementation. A mismatched config, cache or source stops reuse.
+
+### Validation diagnostics
+
+Use the frozen validation cohort from the beam comparison. Pass one or more
+`points.json` files to locate matching checkpoints. The diagnostic reads the
+checkpoint identities and selection records only. It never uses test scores
+to select a configuration. Report files contain eligible test rankings only.
+Keep one version of evaluation code per output directory.
+
+```bash
+python -m scripts.mogfn.smoke --root "$ROOT" --output "$ROOT/smoke" --device cpu
+python -m scripts.mogfn.benchmark --root "$ROOT" --output "$ROOT/timing.json" --device cpu
+python -m scripts.mogfn.diagnose --root "$ROOT" --cohort "$COHORT" \
+  --points "$ROOT/test-policy-tb/points.json" --histories 128 --draws 128 \
+  --device cuda --beam 100 --output "$ROOT/policy-diagnostics"
+```
+
+The diagnostic visits all branching prefixes, samples independent first items
+token by token, and compares exact and beam rankings at 21 weights. Fixed
+specialists use their trained weight. SFT uses a geometric reference. For sparse
+teachers the reverse KL can be infinite. Read the support flag and outside mass
+with the null value. Sample frequencies are noisy when the catalog is large.
+Timing includes synchronization on CUDA. CPU peak RSS covers the whole process.
+
 ## Run a comparison
 
 In the two-objective geometric recipe the teacher mass is proportional to
@@ -165,3 +247,29 @@ The history policy and beam width are separate experimental choices.
 Only reuse beam receipts with explicit eligible-child normalization. Re-evaluate
 fixed checkpoints and repeat checkpoint selection if it depended on legacy beam
 metrics. Do not mix legacy beam scores or derived comparisons into new results.
+
+### Paired normalization ablation
+
+The default is `eligible_children`. The validation-only comparison runs both rules
+on the same frozen checkpoint, cohort, history exclusions, preference and beam width.
+`full_vocabulary` applies log-softmax across the complete token vocabulary before
+masking invalid children. In this arm a forced transition can have a negative log
+score. The policy used for training, ordinary generation and selection stays unchanged.
+
+```bash
+python -m scripts.mogfn.compare_normalization --root "$ROOT" --cohort "$COHORT" \
+  --points "$ROOT/test-policy-tb/points.json" --histories 512 \
+  --beam 20 --k 20 --output "$ROOT/normalization-audit"
+```
+
+Use a fresh output directory and a validation cohort JSON with `bundle` (input
+manifest SHA-256), `split` set to `validation`, zero-based dataset `indices` and
+corresponding internal `users` in order. The initial TIGER is always included.
+With no `--points` it is the only model. Provide the original run directories
+alongside the test receipts so checkpoint and config hashes can be verified.
+Only checkpoint identities and metadata are read from the receipts.
+
+`paired_validation.csv` stores both arms in the same row. Deltas equal eligible
+minus full vocabulary. Overlap is the fraction of shared items at K.
+The manifest records hashes and the exact protocol. The output is diagnostic
+and cannot serve as a test receipt, a selection input or a dashboard import.
